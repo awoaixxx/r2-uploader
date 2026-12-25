@@ -31,7 +31,10 @@ struct ContentView: View {
                 if let completed = engine.completedInfo { completedSection(completed) }
                 if let error = engine.errorText {
                     Section {
-                        Text(error).foregroundStyle(.red).font(.callout)
+                        Text(error)
+                            .foregroundStyle(.red)
+                            .font(.callout)
+                            .textSelection(.enabled)
                     }
                 }
                 Section {

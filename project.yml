@@ -12,8 +12,8 @@ targets:
       path: R2Uploader/Info.plist
       properties:
         CFBundleDisplayName: R2上传
-        CFBundleVersion: "6"
-        CFBundleShortVersionString: "1.5"
+        CFBundleVersion: "7"
+        CFBundleShortVersionString: "2.0"
         UISupportedInterfaceOrientations: [UIInterfaceOrientationPortrait]
         UILaunchScreen: {}
     settings:
@@ -22,5 +22,5 @@ targets:
         ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
         TARGETED_DEVICE_FAMILY: "1"
         SWIFT_VERSION: "5.0"
-        MARKETING_VERSION: "1.5"
-        CURRENT_PROJECT_VERSION: "6"
+        MARKETING_VERSION: "2.0"
+        CURRENT_PROJECT_VERSION: "7"

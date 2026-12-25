@@ -16,7 +16,8 @@ final class AppDelegate: NSObject, UIApplicationDelegate {
     func application(_ application: UIApplication,
                      handleEventsForBackgroundURLSession identifier: String,
                      completionHandler: @escaping () -> Void) {
-        UploadEngine.shared.noteBackgroundWake(completionHandler: completionHandler)
+        UploadEngine.shared.noteBackgroundWake(identifier: identifier,
+                                               completionHandler: completionHandler)
     }
 }
 

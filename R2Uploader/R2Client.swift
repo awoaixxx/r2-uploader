@@ -7,33 +7,62 @@ struct R2Error: Error, CustomStringConvertible {
     var code: String?
     var description: String { message }
 
+    /// Whether the failure is typically transient and worth retrying.
     var isRetryable: Bool {
-        if let status {
-            return status == 408 || status == 429 || status >= 500
+        if let code, Self.retryableCodes.contains(code) {
+            return true
         }
-        return true // network-level failure
+        guard let status else {
+            return true // Network-level failure without HTTP response
+        }
+        return status == 408 || status == 429 || status >= 500
     }
+
+    static let retryableCodes: Set<String> = [
+        "RequestTimeTooSkewed",
+        "SignatureDoesNotMatch",
+        "RequestExpired",
+        "ExpiredToken",
+        "RequestTimeout",
+        "SlowDown",
+        "InternalError",
+        "ServiceUnavailable",
+    ]
 }
 
-/// Direct S3-API client for one Cloudflare R2 bucket.
+/// Direct S3-compatible client for a single Cloudflare R2 bucket.
 /// Path-style: https://<account>.r2.cloudflarestorage.com/<bucket>/<key>
-/// Region "auto", service "s3", hand-rolled SigV4 with a real payload hash.
-/// No Worker relay anywhere: parts go straight from the phone to R2, which
-/// is what makes 20GB files possible at all.
+/// Region "auto", service "s3", AWS Signature Version 4 (CryptoKit).
 struct R2Client {
     let config: R2Config
 
-    private var host: String { "\(config.accountID).r2.cloudflarestorage.com" }
+    static let unsignedPayload = "UNSIGNED-PAYLOAD"
 
-    // MARK: - SigV4 primitives (mirrored by tools/sigv4_check.py)
+    private static let controlSession: URLSession = {
+        let cfg = URLSessionConfiguration.default
+        cfg.waitsForConnectivity = true
+        cfg.timeoutIntervalForRequest = 60
+        cfg.timeoutIntervalForResource = 300
+        cfg.httpMaximumConnectionsPerHost = 4
+        return URLSession(configuration: cfg)
+    }()
+
+    private var host: String {
+        "\(config.accountID).r2.cloudflarestorage.com"
+    }
+
+    // MARK: - SigV4 helpers
 
     static func percentEncode(_ s: String) -> String {
-        // RFC 3986 unreserved only: A-Za-z0-9 - . _ ~
+        // RFC 3986 unreserved characters only: A-Z a-z 0-9 - . _ ~
         var out = ""
+        out.reserveCapacity(s.utf8.count)
         for byte in s.utf8 {
-            let c = Character(UnicodeScalar(byte))
-            if c.isASCII && (c.isLetter || c.isNumber || c == "-" || c == "." || c == "_" || c == "~") {
-                out.append(c)
+            if (byte >= 0x41 && byte <= 0x5A) // A-Z
+                || (byte >= 0x61 && byte <= 0x7A) // a-z
+                || (byte >= 0x30 && byte <= 0x39) // 0-9
+                || byte == 0x2D || byte == 0x2E || byte == 0x5F || byte == 0x7E {
+                out.append(Character(UnicodeScalar(byte)))
             } else {
                 out += String(format: "%%%02X", byte)
             }
@@ -44,8 +73,11 @@ struct R2Client {
     static func canonicalURI(bucket: String, key: String?) -> String {
         var path = "/" + percentEncode(bucket)
         if let key, !key.isEmpty {
-            for segment in key.split(separator: "/", omittingEmptySubsequences: false) {
-                path += "/" + percentEncode(String(segment))
+            let trimmedKey = key.hasPrefix("/") ? String(key.drop(while: { $0 == "/" })) : key
+            if !trimmedKey.isEmpty {
+                for segment in trimmedKey.split(separator: "/", omittingEmptySubsequences: false) {
+                    path += "/" + percentEncode(String(segment))
+                }
             }
         }
         return path
@@ -53,18 +85,14 @@ struct R2Client {
 
     static func canonicalQuery(_ query: [(String, String?)]) -> String {
         var pairs: [(String, String)] = []
+        pairs.reserveCapacity(query.count)
         for item in query {
             pairs.append((percentEncode(item.0), percentEncode(item.1 ?? "")))
         }
-        pairs.sort { (a: (String, String), b: (String, String)) -> Bool in
-            if a.0 != b.0 { return a.0 < b.0 }
-            return a.1 < b.1
+        pairs.sort { a, b in
+            a.0 != b.0 ? a.0 < b.0 : a.1 < b.1
         }
-        var parts: [String] = []
-        for pair in pairs {
-            parts.append(pair.0 + "=" + pair.1)
-        }
-        return parts.joined(separator: "&")
+        return pairs.map { "\($0.0)=\($0.1)" }.joined(separator: "&")
     }
 
     static func sha256Hex(_ data: Data) -> String {
@@ -72,53 +100,65 @@ struct R2Client {
     }
 
     private static func hmac(_ key: Data, _ message: String) -> Data {
-        Data(Array(HMAC<SHA256>.authenticationCode(for: Data(message.utf8),
-                                                  using: SymmetricKey(data: key))))
+        Data(HMAC<SHA256>.authenticationCode(
+            for: Data(message.utf8),
+            using: SymmetricKey(data: key)
+        ))
     }
 
-    func signedRequest(method: String, key: String?,
-                       query: [(String, String?)] = [], body: Data? = nil) -> URLRequest {
-        signedRequest(method: method, key: key, query: query,
-                      payloadHash: Self.sha256Hex(body ?? Data()), body: body)
+    private static let amzDateFormatter: DateFormatter = {
+        let f = DateFormatter()
+        f.locale = Locale(identifier: "en_US_POSIX")
+        f.timeZone = TimeZone(secondsFromGMT: 0)
+        f.dateFormat = "yyyyMMdd'T'HHmmss'Z'"
+        return f
+    }()
+
+    private static let dateLock = NSLock()
+
+    private static func formattedAmzDate(_ date: Date = Date()) -> String {
+        dateLock.lock()
+        defer { dateLock.unlock() }
+        return amzDateFormatter.string(from: date)
     }
 
-    /// Signed UploadPart request for a part file uploaded by a background
-    /// URLSession: the payload hash was computed while slicing the part to
-    /// disk, so the body itself is never loaded into memory here.
-    func signedUploadPartRequest(key: String, uploadID: String, number: Int,
-                                 payloadHash: String, contentLength: Int64) -> URLRequest {
-        var request = signedRequest(
-            method: "PUT", key: key,
-            query: [("partNumber", String(number)), ("uploadId", uploadID)],
-            payloadHash: payloadHash, body: nil)
-        request.setValue(String(contentLength), forHTTPHeaderField: "Content-Length")
-        request.timeoutInterval = 3600
-        return request
-    }
-
-    private func signedRequest(method: String, key: String?,
-                               query: [(String, String?)],
-                               payloadHash: String, body: Data?) -> URLRequest {
-        let payload = body ?? Data()
-
-        let now = Date()
-        let amzFormatter = DateFormatter()
-        amzFormatter.locale = Locale(identifier: "en_US_POSIX")
-        amzFormatter.timeZone = TimeZone(secondsFromGMT: 0)
-        amzFormatter.dateFormat = "yyyyMMdd'T'HHmmss'Z'"
-        let amzDate = amzFormatter.string(from: now)
+    /// Build a SigV4-signed URLRequest.
+    /// Does NOT manually set reserved headers (`Host` or `Content-Length`) —
+    /// `URLSession` emits both automatically from the URL and body/file size.
+    func signedRequest(
+        method: String,
+        key: String?,
+        query: [(String, String?)] = [],
+        body: Data? = nil,
+        contentType: String? = nil,
+        payloadHash: String? = nil,
+        timeoutInterval: TimeInterval = 60
+    ) -> URLRequest {
+        let resolvedHash = payloadHash ?? Self.sha256Hex(body ?? Data())
+        let amzDate = Self.formattedAmzDate()
         let dateStamp = String(amzDate.prefix(8))
 
         let uri = Self.canonicalURI(bucket: config.bucket, key: key)
         let queryString = Self.canonicalQuery(query)
-        let canonicalHeaders = "host:\(host)\nx-amz-content-sha256:\(payloadHash)\nx-amz-date:\(amzDate)\n"
+
+        let canonicalHeaders = "host:\(host)\nx-amz-content-sha256:\(resolvedHash)\nx-amz-date:\(amzDate)\n"
         let signedHeaders = "host;x-amz-content-sha256;x-amz-date"
-        let canonicalRequest = [method, uri, queryString, canonicalHeaders,
-                                signedHeaders, payloadHash].joined(separator: "\n")
+        let canonicalRequest = [
+            method,
+            uri,
+            queryString,
+            canonicalHeaders,
+            signedHeaders,
+            resolvedHash,
+        ].joined(separator: "\n")
 
         let scope = "\(dateStamp)/auto/s3/aws4_request"
-        let stringToSign = ["AWS4-HMAC-SHA256", amzDate, scope,
-                            Self.sha256Hex(Data(canonicalRequest.utf8))].joined(separator: "\n")
+        let stringToSign = [
+            "AWS4-HMAC-SHA256",
+            amzDate,
+            scope,
+            Self.sha256Hex(Data(canonicalRequest.utf8)),
+        ].joined(separator: "\n")
 
         var signingKey = Self.hmac(Data("AWS4\(config.secretAccessKey)".utf8), dateStamp)
         signingKey = Self.hmac(signingKey, "auto")
@@ -131,21 +171,44 @@ struct R2Client {
         components.scheme = "https"
         components.host = host
         components.percentEncodedPath = uri
-        if !queryString.isEmpty { components.percentEncodedQuery = queryString }
+        if !queryString.isEmpty {
+            components.percentEncodedQuery = queryString
+        }
 
-        // A malformed Account ID must fail as a network error, not crash.
-        var request = URLRequest(url: components.url
-                                 ?? URL(string: "https://invalid.invalid")!)
+        // Fallback URL ensures malformed Account ID surfaces as a network error instead of crashing.
+        var request = URLRequest(url: components.url ?? URL(string: "https://invalid.invalid")!)
         request.httpMethod = method
-        request.setValue(host, forHTTPHeaderField: "host")
-        request.setValue(payloadHash, forHTTPHeaderField: "x-amz-content-sha256")
+        request.timeoutInterval = timeoutInterval
+        request.setValue(resolvedHash, forHTTPHeaderField: "x-amz-content-sha256")
         request.setValue(amzDate, forHTTPHeaderField: "x-amz-date")
-        request.setValue("AWS4-HMAC-SHA256 Credential=\(config.accessKeyID)/\(scope), "
-                         + "SignedHeaders=\(signedHeaders), Signature=\(signature)",
-                         forHTTPHeaderField: "Authorization")
-        if body != nil { request.httpBody = payload }
-        request.timeoutInterval = 300
+        request.setValue(
+            "AWS4-HMAC-SHA256 Credential=\(config.accessKeyID)/\(scope), "
+                + "SignedHeaders=\(signedHeaders), Signature=\(signature)",
+            forHTTPHeaderField: "Authorization"
+        )
+        if let contentType {
+            request.setValue(contentType, forHTTPHeaderField: "Content-Type")
+        }
+        if let body {
+            request.httpBody = body
+        }
         return request
+    }
+
+    /// Signed UploadPart request for a background `URLSession.uploadTask(with:fromFile:)`.
+    /// Uses `UNSIGNED-PAYLOAD` over HTTPS so we don't spend background CPU time
+    /// re-hashing tens of megabytes before enqueueing; integrity is protected by
+    /// TLS and verified via the server-returned ETag on every part.
+    func signedUploadPartRequest(key: String, uploadID: String, number: Int) -> URLRequest {
+        signedRequest(
+            method: "PUT",
+            key: key,
+            query: [("partNumber", String(number)), ("uploadId", uploadID)],
+            body: nil,
+            contentType: "application/octet-stream",
+            payloadHash: Self.unsignedPayload,
+            timeoutInterval: 120
+        )
     }
 
     // MARK: - XML helpers
@@ -162,6 +225,8 @@ struct R2Client {
         s.replacingOccurrences(of: "&", with: "&amp;")
             .replacingOccurrences(of: "<", with: "&lt;")
             .replacingOccurrences(of: ">", with: "&gt;")
+            .replacingOccurrences(of: "\"", with: "&quot;")
+            .replacingOccurrences(of: "'", with: "&apos;")
     }
 
     static func xmlValue(_ tag: String, in xml: String) -> String? {
@@ -176,32 +241,49 @@ struct R2Client {
         let code = xmlValue("Code", in: xml)
         let message = xmlValue("Message", in: xml)
         var text = "\(context)失败：HTTP \(status)"
-        if let code { text += "，\(code)" }
+        if let code, !code.isEmpty { text += "，\(code)" }
         if let message, !message.isEmpty { text += "，\(message)" }
         if status == 403 {
-            text += "（检查 Account ID、Access Key/Secret 是否正确，令牌是否只限这个桶且为 Object Read & Write）"
+            text += "（请检查 Account ID、Access Key / Secret 是否正确，令牌权限是否为 Object Read & Write 且包含该桶）"
         }
         return R2Error(message: text, status: status, code: code)
     }
 
-    // MARK: - Transport
+    // MARK: - Control-plane transport
 
-    /// Small control-plane requests, retried on network/5xx failures.
-    func perform(method: String, key: String?, query: [(String, String?)] = [],
-                 body: Data? = nil, context: String,
-                 okStatuses: Set<Int> = [200, 204]) async throws -> (Data, HTTPURLResponse) {
+    func perform(
+        method: String,
+        key: String?,
+        query: [(String, String?)] = [],
+        body: Data? = nil,
+        contentType: String? = nil,
+        context: String,
+        okStatuses: Set<Int> = [200, 204],
+        maxAttempts: Int = 4
+    ) async throws -> (Data, HTTPURLResponse) {
         var lastError: R2Error?
-        for attempt in 1...3 {
+        for attempt in 1...max(1, maxAttempts) {
             if Task.isCancelled { throw R2Error(message: "已取消") }
             do {
-                let request = signedRequest(method: method, key: key, query: query, body: body)
-                let (data, response) = try await URLSession.shared.data(for: request)
+                let request = signedRequest(
+                    method: method,
+                    key: key,
+                    query: query,
+                    body: body,
+                    contentType: contentType,
+                    timeoutInterval: 60
+                )
+                let (data, response) = try await Self.controlSession.data(for: request)
                 guard let http = response as? HTTPURLResponse else {
                     throw R2Error(message: "\(context)失败：无 HTTP 响应")
                 }
-                if okStatuses.contains(http.statusCode) { return (data, http) }
+                if okStatuses.contains(http.statusCode) {
+                    return (data, http)
+                }
                 let err = Self.errorFrom(status: http.statusCode, body: data, context: context)
-                if !err.isRetryable || attempt == 3 { throw err }
+                if !err.isRetryable || attempt == maxAttempts {
+                    throw err
+                }
                 lastError = err
             } catch let err as R2Error {
                 throw err
@@ -210,46 +292,52 @@ struct R2Client {
                     throw R2Error(message: "已取消")
                 }
                 let err = R2Error(message: "\(context)失败：\(error.localizedDescription)")
-                if attempt == 3 { throw err }
+                if attempt == maxAttempts { throw err }
                 lastError = err
             }
-            try? await Task.sleep(nanoseconds: UInt64(attempt) * 1_000_000_000)
+            let delay = UInt64(min(16, 1 << (attempt - 1)))
+            try? await Task.sleep(nanoseconds: delay * 1_000_000_000)
         }
         throw lastError ?? R2Error(message: "\(context)失败")
     }
 
-    // MARK: - Operations
+    // MARK: - S3 operations
 
-    /// Returns HTTP status of HeadBucket (200 = bucket reachable).
     func headBucketStatus() async throws -> Int {
-        let request = signedRequest(method: "HEAD", key: nil)
-        let (_, response) = try await URLSession.shared.data(for: request)
+        let request = signedRequest(method: "HEAD", key: nil, timeoutInterval: 30)
+        let (_, response) = try await Self.controlSession.data(for: request)
         return (response as? HTTPURLResponse)?.statusCode ?? 0
     }
 
-    /// Object size if it exists, nil if 404. Throws on other errors.
     func headObject(key: String) async throws -> Int64? {
-        let request = signedRequest(method: "HEAD", key: key)
-        let (data, response) = try await URLSession.shared.data(for: request)
-        guard let http = response as? HTTPURLResponse else {
-            throw R2Error(message: "检查文件失败：无 HTTP 响应")
-        }
+        let (data, http) = try await perform(
+            method: "HEAD",
+            key: key,
+            context: "检查文件",
+            okStatuses: [200, 404],
+            maxAttempts: 3
+        )
         if http.statusCode == 404 { return nil }
         if http.statusCode == 200 {
             if let len = http.value(forHTTPHeaderField: "Content-Length"),
-               let size = Int64(len) { return size }
+               let size = Int64(len) {
+                return size
+            }
             return http.expectedContentLength >= 0 ? http.expectedContentLength : 0
         }
         throw Self.errorFrom(status: http.statusCode, body: data, context: "检查文件")
     }
 
     func createMultipartUpload(key: String) async throws -> String {
-        let (data, _) = try await perform(method: "POST", key: key,
-                                          query: [("uploads", nil)],
-                                          context: "创建分片上传")
+        let (data, _) = try await perform(
+            method: "POST",
+            key: key,
+            query: [("uploads", nil)],
+            context: "创建分片上传"
+        )
         let xml = String(data: data, encoding: .utf8) ?? ""
         guard let uploadID = Self.xmlValue("UploadId", in: xml), !uploadID.isEmpty else {
-            throw R2Error(message: "创建分片上传失败：响应里没有 UploadId")
+            throw R2Error(message: "创建分片上传失败：响应中缺少 UploadId")
         }
         return uploadID
     }
@@ -259,19 +347,26 @@ struct R2Client {
         var marker: String?
         while true {
             var query: [(String, String?)] = [("uploadId", uploadID)]
-            if let marker { query.append(("part-number-marker", marker)) }
-            let (data, _) = try await perform(method: "GET", key: key, query: query,
-                                              context: "读取已传分片")
+            if let marker {
+                query.append(("part-number-marker", marker))
+            }
+            let (data, _) = try await perform(
+                method: "GET",
+                key: key,
+                query: query,
+                context: "读取已传分片"
+            )
             let xml = String(data: data, encoding: .utf8) ?? ""
             for block in xml.components(separatedBy: "<Part>").dropFirst() {
                 if let numStr = Self.xmlValue("PartNumber", in: block),
                    let num = Int(numStr),
-                   let etag = Self.xmlValue("ETag", in: block) {
+                   let etag = Self.xmlValue("ETag", in: block), !etag.isEmpty {
                     result[num] = etag
                 }
             }
             if Self.xmlValue("IsTruncated", in: xml) == "true",
-               let next = Self.xmlValue("NextPartNumberMarker", in: xml), !next.isEmpty {
+               let next = Self.xmlValue("NextPartNumberMarker", in: xml),
+               !next.isEmpty, next != marker {
                 marker = next
             } else {
                 return result
@@ -279,33 +374,52 @@ struct R2Client {
         }
     }
 
-    func completeMultipartUpload(key: String, uploadID: String,
-                                 parts: [(number: Int, etag: String)]) async throws {
+    func completeMultipartUpload(
+        key: String,
+        uploadID: String,
+        parts: [(number: Int, etag: String)]
+    ) async throws {
         var xml = "<CompleteMultipartUpload>"
         for part in parts.sorted(by: { $0.number < $1.number }) {
             xml += "<Part><PartNumber>\(part.number)</PartNumber>"
             xml += "<ETag>\(Self.xmlEscape(part.etag))</ETag></Part>"
         }
         xml += "</CompleteMultipartUpload>"
-        let (data, _) = try await perform(method: "POST", key: key,
-                                          query: [("uploadId", uploadID)],
-                                          body: Data(xml.utf8),
-                                          context: "完成分片上传")
+
+        let (data, _) = try await perform(
+            method: "POST",
+            key: key,
+            query: [("uploadId", uploadID)],
+            body: Data(xml.utf8),
+            contentType: "application/xml",
+            context: "合并分片",
+            maxAttempts: 4
+        )
         // S3 quirk: Complete can return HTTP 200 with an <Error> body.
         let text = String(data: data, encoding: .utf8) ?? ""
         if text.contains("<Error>") || text.contains("<Error ") {
-            throw Self.errorFrom(status: 200, body: data, context: "完成分片上传")
+            throw Self.errorFrom(status: 200, body: data, context: "合并分片")
         }
     }
 
     func abortMultipartUpload(key: String, uploadID: String) async throws {
-        _ = try await perform(method: "DELETE", key: key,
-                              query: [("uploadId", uploadID)],
-                              context: "取消分片上传", okStatuses: [200, 204, 404])
+        _ = try await perform(
+            method: "DELETE",
+            key: key,
+            query: [("uploadId", uploadID)],
+            context: "取消分片上传",
+            okStatuses: [200, 204, 404],
+            maxAttempts: 3
+        )
     }
 
     func putObject(key: String, body: Data) async throws {
-        _ = try await perform(method: "PUT", key: key, body: body, context: "上传")
+        _ = try await perform(
+            method: "PUT",
+            key: key,
+            body: body,
+            contentType: "application/octet-stream",
+            context: "上传"
+        )
     }
 }
-
