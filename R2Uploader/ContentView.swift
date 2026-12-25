@@ -13,18 +13,7 @@ final class ConfigStore: ObservableObject {
 struct ContentView: View {
     @StateObject private var store = ConfigStore()
     @StateObject private var engine = UploadEngine()
-    @State private var activeSheet: ActiveSheet?
-
-    enum ActiveSheet: Identifiable {
-        case settings
-        case picker
-        var id: Int {
-            switch self {
-            case .settings: return 0
-            case .picker: return 1
-            }
-        }
-    }
+    @State private var showingSettings = false
     @State private var confirmingCancel = false
     @State private var copied = false
 
@@ -52,25 +41,14 @@ struct ContentView: View {
             .toolbar {
                 ToolbarItem(placement: .topBarTrailing) {
                     Button {
-                        activeSheet = .settings
+                        showingSettings = true
                     } label: {
                         Label("设置", systemImage: "gearshape")
                     }
                 }
             }
-            .sheet(item: $activeSheet) { sheet in
-                switch sheet {
-                case .settings:
-                    SettingsView(store: store)
-                case .picker:
-                    DocumentPicker(
-                        isPresented: Binding(
-                            get: { activeSheet == .picker },
-                            set: { if !$0 { activeSheet = nil } })
-                    ) { url in
-                        engine.selectFile(url)
-                    }
-                }
+            .sheet(isPresented: $showingSettings) {
+                SettingsView(store: store)
             }
             .confirmationDialog(engine.overwritePrompt ?? "",
                                 isPresented: Binding(
@@ -92,6 +70,15 @@ struct ContentView: View {
         }
     }
 
+    /// Same imperative picker as AppFiles (device-verified): asCopy copies
+    /// land in our sandbox, multi-select on, delivery in the dismiss
+    /// completion. Only the first file is uploaded.
+    private func presentPicker() {
+        DocumentPickerPresenter.present(onPick: { urls in
+            engine.selectFiles(urls)
+        }, onCancel: {})
+    }
+
     private var configSection: some View {
         Section("目标桶（只传这一个）") {
             if store.config.isComplete {
@@ -102,7 +89,7 @@ struct ContentView: View {
             } else {
                 Text("还没配置。先去设置填 Account ID、桶名和 R2 API 令牌的 Access Key / Secret。")
                     .foregroundStyle(.secondary)
-                Button("去设置") { activeSheet = .settings }
+                Button("去设置") { showingSettings = true }
             }
         }
     }
@@ -115,7 +102,7 @@ struct ContentView: View {
                 LabeledContent("大小", value: UploadEngine.formatBytes(job.fileSize))
                 LabeledContent("分片", value: "\(job.completed.count)/\(job.totalParts) 片已传")
                 if engine.needsReselect {
-                    Text("原文件无法自动打开（可能被移动或删除），请重新选择同一个文件续传。")
+                    Text("App 内的文件副本无法自动打开，请重新选择同一个文件续传（会重新复制进 App）。")
                         .font(.callout)
                         .foregroundStyle(.orange)
                 }
@@ -129,13 +116,16 @@ struct ContentView: View {
                 LabeledContent("已选", value: name)
                 LabeledContent("大小", value: UploadEngine.formatBytes(engine.selectedSize))
             } else {
-                Text("未选择文件，支持单个文件最大 20GB 以上（分片直传，不复制进 App）。")
+                Text("未选择文件，支持单个文件 20GB 以上分片直传。")
                     .foregroundStyle(.secondary)
             }
             Button(engine.job == nil ? "选择文件" : "重新选择同一文件") {
-                activeSheet = .picker
+                presentPicker()
             }
             .disabled(engine.isUploading)
+            Text("选择后系统会先把文件复制进 App，大文件需要足够剩余空间，复制可能需要一些时间（复制完成选择器才会关闭）。上传完成或取消后自动删除副本释放空间；多选只传第一个。")
+                .font(.footnote)
+                .foregroundStyle(.secondary)
         }
     }
 
@@ -169,7 +159,7 @@ struct ContentView: View {
             } else if engine.job != nil {
                 Button(engine.needsReselect ? "重新选择文件后继续" : "继续上传") {
                     if engine.needsReselect {
-                        activeSheet = .picker
+                        presentPicker()
                     } else {
                         engine.start(config: store.config)
                     }

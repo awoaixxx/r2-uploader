@@ -82,33 +82,64 @@ final class UploadEngine: ObservableObject {
 
     // MARK: - File selection
 
-    func selectFile(_ url: URL) {
+    /// Picker is the AppFiles implementation (`asCopy: true`, multi-select):
+    /// the system copies picked files into our sandbox. This app uploads a
+    /// single file, so only the first pick is kept and the extra sandbox
+    /// copies are deleted right away. The kept copy lives until the upload
+    /// completes, the job is cancelled, or a new selection replaces it;
+    /// pause/failure keep it for resume. Only copies inside our own sandbox
+    /// are ever deleted, never the user's original file.
+    func selectFiles(_ urls: [URL]) {
+        guard let url = urls.first else { return }
+        let extras = Array(urls.dropFirst())
+        extras.forEach { Self.deleteSandboxCopy($0) }
+        let multiNote = extras.isEmpty ? ""
+            : "（多选了 \(urls.count) 个，只传第一个，其余副本已删除）"
         errorText = nil
         completedInfo = nil
         completedKey = nil
         guard let size = Self.fileSize(of: url) else {
+            Self.deleteSandboxCopy(url)
             errorText = "读取文件失败：无法获取文件大小，请重新选择"
             return
         }
         if var job {
             // With an unfinished job the picker is a re-select for resume.
             guard url.lastPathComponent == job.fileName, size == job.fileSize else {
+                Self.deleteSandboxCopy(url)
                 errorText = "所选文件与未完成任务不一致（需要 \(job.fileName)，\(Self.formatBytes(job.fileSize))）。要传新文件请先取消未完成任务。"
                 return
             }
+            let oldURL = selectedURL
             setSelected(url: url, size: size)
             job.bookmarkData = makeBookmark(url)
             self.job = job
             saveJob()
             needsReselect = false
-            statusText = "已重新关联文件，可继续上传"
+            statusText = "已重新关联文件，可继续上传" + multiNote
+            if let oldURL, oldURL.path != url.path {
+                Self.deleteSandboxCopy(oldURL)
+            }
             return
         }
+        let oldURL = selectedURL
         setSelected(url: url, size: size)
-        statusText = "已选择文件"
+        statusText = "已选择文件" + multiNote
         sentBytes = 0
         speedBytesPerSec = 0
         etaSeconds = nil
+        if let oldURL, oldURL.path != url.path {
+            Self.deleteSandboxCopy(oldURL)
+        }
+    }
+
+    static func isSandboxCopy(_ url: URL) -> Bool {
+        url.path.hasPrefix(NSHomeDirectory() + "/")
+    }
+
+    static func deleteSandboxCopy(_ url: URL) {
+        guard isSandboxCopy(url) else { return }
+        try? FileManager.default.removeItem(at: url)
     }
 
     private func setSelected(url: URL, size: Int64) {
@@ -296,6 +327,8 @@ final class UploadEngine: ObservableObject {
     }
 
     private func clearJob() {
+        // Only reached on cancel, after any running upload has stopped.
+        let copyURL = selectedURL
         job = nil
         Self.deleteJobFile()
         inFlight = [:]
@@ -307,6 +340,7 @@ final class UploadEngine: ObservableObject {
         selectedName = nil
         selectedSize = 0
         stopAccessing()
+        if let copyURL { Self.deleteSandboxCopy(copyURL) }
     }
 
     // MARK: - Upload execution
@@ -429,9 +463,10 @@ final class UploadEngine: ObservableObject {
     }
 
     private func finishSuccess(job: UploadJob) {
+        let copyURL = selectedURL
         completedKey = job.key
         completedInfo = "上传完成\n桶：\(job.bucket)\nKey：\(job.key)\n大小：\(Self.formatBytes(job.fileSize))"
-        statusText = "上传完成"
+        statusText = "上传完成，App 内的文件副本已删除"
         sentBytes = job.fileSize
         speedBytesPerSec = 0
         etaSeconds = nil
@@ -441,6 +476,7 @@ final class UploadEngine: ObservableObject {
         selectedName = nil
         selectedSize = 0
         stopAccessing()
+        if let copyURL { Self.deleteSandboxCopy(copyURL) }
     }
 
     private func uploadMissing(_ missing: [Int], job: UploadJob, fileURL: URL,

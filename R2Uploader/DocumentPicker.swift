@@ -1,68 +1,72 @@
-import SwiftUI
 import UIKit
 import UniformTypeIdentifiers
 
-/// SwiftUI sheet-driven document picker, single file, `asCopy: false`.
+/// UIKit document picker presented imperatively from the top view controller.
 ///
-/// A 20GB file must NOT be copied into the sandbox first (that doubles the
-/// space needed and can fail outright), so we take the security-scoped URL
-/// and read it in place, part by part.
-///
-/// Presentation is state-driven (`.sheet` + `UIViewControllerRepresentable`)
-/// instead of imperative `topViewController.present(...)`: on the user's
-/// device the imperative version opened the picker but tapping a file did
-/// nothing and the picker never closed (delegate callback not delivered).
-/// The coordinator is held by the representable context, selection is
-/// delivered to `onPick` first, and only then is the sheet closed through
-/// the binding — the same deliver-then-dismiss order that worked on device
-/// in AppFiles.
-struct DocumentPicker: UIViewControllerRepresentable {
-    @Binding var isPresented: Bool
-    var onPick: (URL) -> Void
+/// SwiftUI's `.fileImporter` completion never delivered the selection on the
+/// user's device (picker stayed open after tapping 打开）, so picking goes
+/// through UIDocumentPickerViewController + delegate instead. `asCopy: true`
+/// makes the system hand us sandbox copies, so no security-scoped access is
+/// needed afterwards.
+@MainActor
+enum DocumentPickerPresenter {
+    private static var activeCoordinator: Coordinator?
 
-    func makeCoordinator() -> Coordinator {
-        Coordinator(parent: self)
-    }
-
-    func makeUIViewController(context: Context) -> UIDocumentPickerViewController {
-        // Broadest possible set so any extension (ipa/zip/video/unknown)
-        // stays tappable: `.data` covers files, `.item`/`.content` cover
-        // everything else providers may vend.
-        let picker = UIDocumentPickerViewController(
-            forOpeningContentTypes: [.data, .item, .content],
-            asCopy: false)
-        picker.allowsMultipleSelection = false
+    static func present(onPick: @escaping ([URL]) -> Void,
+                        onCancel: @escaping () -> Void) {
+        guard let presenter = topViewController() else {
+            onPick([])
+            return
+        }
+        let picker = UIDocumentPickerViewController(forOpeningContentTypes: [.item],
+                                                     asCopy: true)
+        picker.allowsMultipleSelection = true
         picker.shouldShowFileExtensions = true
-        picker.delegate = context.coordinator
-        return picker
+        let coordinator = Coordinator(onPick: onPick, onCancel: onCancel)
+        picker.delegate = coordinator
+        activeCoordinator = coordinator
+        presenter.present(picker, animated: true)
     }
 
-    func updateUIViewController(_ uiViewController: UIDocumentPickerViewController,
-                                context: Context) {
-        // Keep the coordinator's parent (binding + callback) current.
-        context.coordinator.parent = self
+    private static func topViewController() -> UIViewController? {
+        let scenes = UIApplication.shared.connectedScenes
+            .compactMap { $0 as? UIWindowScene }
+        let window = scenes.flatMap { $0.windows }.first { $0.isKeyWindow }
+            ?? scenes.first?.windows.first
+        var top = window?.rootViewController
+        while let presented = top?.presentedViewController {
+            top = presented
+        }
+        return top
     }
 
     final class Coordinator: NSObject, UIDocumentPickerDelegate {
-        var parent: DocumentPicker
+        private let onPick: ([URL]) -> Void
+        private let onCancel: () -> Void
 
-        init(parent: DocumentPicker) {
-            self.parent = parent
+        init(onPick: @escaping ([URL]) -> Void, onCancel: @escaping () -> Void) {
+            self.onPick = onPick
+            self.onCancel = onCancel
         }
 
         func documentPicker(_ controller: UIDocumentPickerViewController,
                             didPickDocumentsAt urls: [URL]) {
-            // Deliver the selection first, then close via the binding.
-            // No dismiss-completion callback: that path silently dropped
-            // the selection on device.
-            if let url = urls.first {
-                parent.onPick(url)
+            // Enqueue first so the queue is already populated when the
+            // picker finishes dismissing, then close it.
+            let picked = urls
+            DocumentPickerPresenter.activeCoordinator = nil
+            // Deliver only after dismissal completes, so the remark prompt
+            // can be presented reliably from the top view controller.
+            controller.dismiss(animated: true) { [onPick] in
+                onPick(picked)
             }
-            parent.isPresented = false
         }
 
         func documentPickerWasCancelled(_ controller: UIDocumentPickerViewController) {
-            parent.isPresented = false
+            DocumentPickerPresenter.activeCoordinator = nil
+            controller.dismiss(animated: true) { [onCancel] in
+                onCancel()
+            }
         }
     }
 }

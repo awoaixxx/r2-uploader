@@ -4,7 +4,7 @@
 
 - 只配一个桶：Account ID / 桶名 / Access Key ID / Secret Access Key / 可选目录 prefix，存本机钥匙串。没有列桶、切桶、列文件、删文件功能。
 - 直连 R2 S3 API 分片上传（CreateMultipartUpload / UploadPart / CompleteMultipartUpload / AbortMultipartUpload / ListParts），不经任何 Worker 中转。分片至少 16MiB、总片数不超过 9000，并发 4 片，每片失败自动重试 5 次。
-- 选文件不复制进沙盒（asCopy: false），按偏移分片读取；暂停/被杀/断网后可断点续传（ListParts 对齐），取消会 Abort 服务器分片会话。
+- 选文件用与文件分发相同的选择器（asCopy: true、多选、命令式呈现，真机验证过）：系统先把文件复制进 App 沙盒（大文件需要足够剩余空间、复制需要时间），只传选中的第一个，其余副本立即删除；副本在未完成任务期间保留供续传，上传完成/取消/换文件时自动删除。暂停/被杀/断网后可断点续传（ListParts 对齐），取消会 Abort 服务器分片会话。
 - SigV4 手写实现（CryptoKit），region=auto，path-style，中文文件名正确编码。离线对照脚本见仓库 tools/sigv4_check.py（本地副本）。
 
 用法：Cloudflare 面板 → R2 → 管理 R2 API 令牌，建一个 Object Read & Write 且只限目标桶的令牌，把 Access Key ID / Secret Access Key 填进 App 设置，测试连接通过后选文件上传。上传时保持 App 前台。
