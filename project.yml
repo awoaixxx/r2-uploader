@@ -8,11 +8,15 @@ targets:
     platform: iOS
     deploymentTarget: "17.0"
     sources: [R2Uploader]
+    entitlements:
+      path: R2Uploader/R2Uploader.entitlements
+      properties:
+        com.apple.developer.default-data-protection: NSFileProtectionCompleteUntilFirstUserAuthentication
     info:
       path: R2Uploader/Info.plist
       properties:
         CFBundleDisplayName: R2上传
-        CFBundleVersion: "7"
+        CFBundleVersion: "8"
         CFBundleShortVersionString: "2.0"
         UISupportedInterfaceOrientations: [UIInterfaceOrientationPortrait]
         UILaunchScreen: {}
@@ -23,4 +27,4 @@ targets:
         TARGETED_DEVICE_FAMILY: "1"
         SWIFT_VERSION: "5.0"
         MARKETING_VERSION: "2.0"
-        CURRENT_PROJECT_VERSION: "7"
+        CURRENT_PROJECT_VERSION: "8"
