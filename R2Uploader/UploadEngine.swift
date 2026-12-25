@@ -1639,11 +1639,11 @@ final class UploadEngine: ObservableObject {
         try? FileManager.default.removeItem(at: jobFileURL)
     }
 
-    static func formatBytes(_ bytes: Int64) -> String {
+    nonisolated static func formatBytes(_ bytes: Int64) -> String {
         ByteCountFormatter.string(fromByteCount: bytes, countStyle: .file)
     }
 
-    static func formatDuration(_ seconds: Double) -> String {
+    nonisolated static func formatDuration(_ seconds: Double) -> String {
         let total = Int(seconds.rounded())
         if total < 60 { return "\(total) 秒" }
         if total < 3600 { return "\(total / 60) 分 \(total % 60) 秒" }
