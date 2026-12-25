@@ -16,3 +16,5 @@
 1.4：源文件副本搬到 Application Support/R2Uploader/source 并设 completeUntilFirstUserAuthentication（分片临时文件、job.json 同），修复锁屏后台续排分片时打不开源文件中断；prepare 失败自动重试 3 次。
 
 1.5：并发 4→8（新 background session identifier v2 让连接数生效，旧 session 只排空/认领 1.4 遗留任务，已有任务进度与分片大小不变、续传以 8 并发补缺片）；新任务大文件分片加大（≥4GiB 64MiB/片、≥1GiB 32MiB/片）。
+
+1.6：准备分片并发限 2（上传并发仍 8）、准备+入队用后台 assertion 包住；一片准备失败只延后该片（退避重试、其他分片继续），连续 12 次才停；准备错误第一次就完整显示（阶段+domain/code+剩余空间）并持久化；沙盒副本去掉 security-scoped 并发 start/stop；上传活跃期间不搬源文件；目录保护确保只做一次；默认数据保护 entitlement 设为 completeUntilFirstUserAuthentication，界面诊断行读回实际保护等级。

@@ -114,6 +114,16 @@ struct ContentView: View {
                         .font(.callout)
                         .foregroundStyle(.orange)
                 }
+                if let lastError = job.lastPrepareError, !lastError.isEmpty {
+                    Text("上次准备失败：\(lastError)")
+                        .font(.callout)
+                        .foregroundStyle(.red)
+                }
+                if let diagnostic = engine.diagnosticText {
+                    Text(diagnostic)
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
+                }
             }
         }
     }

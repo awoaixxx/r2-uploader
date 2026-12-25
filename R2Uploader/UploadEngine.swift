@@ -37,6 +37,10 @@ struct UploadJob: Codable {
     var attempts: [String: Int]?
     var generation: Int?
     var halted: Bool?
+    // 1.6: prepare-failure bookkeeping, optional for old job.json compat.
+    var prepareAttempts: [String: Int]?
+    var consecutivePrepareFailures: Int?
+    var lastPrepareError: String?
 
     var totalParts: Int {
         fileSize == 0 ? 1 : Int((fileSize + partSize - 1) / partSize)
@@ -132,6 +136,13 @@ final class UploadEngine: ObservableObject {
     static let legacyBackgroundSessionID = "com.sry.r2uploader.background"
     private static let maxConcurrentParts = 8
     private static let maxPartAttempts = 5
+    /// Slicing a 64MiB part (read + write + SHA256) is heavy; 8 of those
+    /// at once in a background wake is what made prepare fragile. Upload
+    /// concurrency stays 8, prepare concurrency is capped at 2.
+    private static let maxConcurrentPrepares = 2
+    /// Consecutive prepare failures before halting the whole upload.
+    /// One bad prepare only defers that part; it must not kill the job.
+    private static let maxConsecutivePrepareFailures = 12
 
     @Published var job: UploadJob?
     @Published var selectedName: String?
@@ -143,6 +154,9 @@ final class UploadEngine: ObservableObject {
     @Published var completedInfo: String?
     @Published var completedKey: String?
     @Published var overwritePrompt: String?
+    /// Read-back data-protection classes + free space, shown in the UI so
+    /// a prepare failure screenshot carries the evidence with it.
+    @Published var diagnosticText: String?
 
     @Published var sentBytes: Int64 = 0
     @Published var speedBytesPerSec: Double = 0
@@ -174,6 +188,15 @@ final class UploadEngine: ObservableObject {
     private var backgroundCompletionHandler: (() -> Void)?
     private var assertionID: UIBackgroundTaskIdentifier = .invalid
 
+    // Prepare scheduling (1.6): at most 2 slices at a time, the rest
+    // queue here while still holding their upload slot in activeParts.
+    private var preparingCount = 0
+    private var prepareQueue: [(number: Int, generation: Int)] = []
+    /// Parts whose prepare failed and are waiting out a backoff; they do
+    /// not hold a slot, other missing parts fill in meanwhile.
+    private var deferredPrepareUntil: [Int: Date] = [:]
+    private var prepareAssertions: [String: UIBackgroundTaskIdentifier] = [:]
+
     var totalBytes: Int64 { job?.fileSize ?? selectedSize }
     var doneParts: Int { job?.completed.count ?? 0 }
     var totalParts: Int { job?.totalParts ?? 0 }
@@ -194,7 +217,11 @@ final class UploadEngine: ObservableObject {
                 needsReselect = true
                 statusText = "有未完成的上传，但原文件已无法自动打开，请重新选择同一文件续传"
             }
+            if let lastError = job.lastPrepareError, !lastError.isEmpty {
+                errorText = lastError
+            }
             refreshSentBytes()
+            updateDiagnostics()
         }
         ensureBackgroundSession()
         claimTasks(reason: .coldLaunch)
@@ -265,6 +292,7 @@ final class UploadEngine: ObservableObject {
     /// from countOfBytesSent) and top up slots if an upload was running.
     func appBecameActive() {
         ensureBackgroundSession()
+        updateDiagnostics()
         claimTasks(reason: .foregroundReturn)
     }
 
@@ -362,6 +390,13 @@ final class UploadEngine: ObservableObject {
     /// are ever deleted, never the user's original file.
     func selectFiles(_ urls: [URL]) {
         guard let url = urls.first else { return }
+        // Never move/delete/replace the source copy while parts are
+        // preparing or uploading from it.
+        if isUploading || !activeParts.isEmpty {
+            urls.forEach { Self.deleteSandboxCopy($0) }
+            statusText = "上传进行中，不能重新选择文件；先暂停再重新选择"
+            return
+        }
         let extras = Array(urls.dropFirst())
         extras.forEach { Self.deleteSandboxCopy($0) }
         let multiNote = extras.isEmpty ? ""
@@ -420,9 +455,14 @@ final class UploadEngine: ObservableObject {
         selectedURL = url
         selectedName = displayName ?? url.lastPathComponent
         selectedSize = size
-        if url.startAccessingSecurityScopedResource() {
+        // Sandbox copies need no security-scoped access; starting/stopping
+        // it concurrently from several prepares on the same URL can
+        // unbalance the access count and make opens fail.
+        if !Self.isSandboxCopy(url),
+           url.startAccessingSecurityScopedResource() {
             accessingURL = url
         }
+        updateDiagnostics()
     }
 
     private func stopAccessing() {
@@ -431,7 +471,8 @@ final class UploadEngine: ObservableObject {
     }
 
     private func makeBookmark(_ url: URL) -> Data? {
-        let started = url.startAccessingSecurityScopedResource()
+        let started = !Self.isSandboxCopy(url)
+            && url.startAccessingSecurityScopedResource()
         defer { if started { url.stopAccessingSecurityScopedResource() } }
         return try? url.bookmarkData(options: [],
                                      includingResourceValuesForKeys: nil,
@@ -451,7 +492,12 @@ final class UploadEngine: ObservableObject {
         // Inbox into our own source directory and lower its data
         // protection, so a locked device can still read it in the
         // background. Job progress/uploadID/completed parts are untouched.
-        let adopted = Self.adoptSourceCopy(url)
+        // 1.6: never move the source while parts are preparing/uploading
+        // from the old path — parallel prepares captured that path and
+        // would fail to open it. Adopt only when nothing is active.
+        let sourceInUse = isUploading || !activeParts.isEmpty
+            || !prepareQueue.isEmpty || preparingCount > 0
+        let adopted = sourceInUse ? url : Self.adoptSourceCopy(url)
         setSelected(url: adopted, size: job.fileSize, displayName: job.fileName)
         needsReselect = false
         if stale || adopted.path != url.path, var j = self.job {
@@ -463,7 +509,8 @@ final class UploadEngine: ObservableObject {
     }
 
     static func fileSize(of url: URL) -> Int64? {
-        let started = url.startAccessingSecurityScopedResource()
+        let started = !isSandboxCopy(url)
+            && url.startAccessingSecurityScopedResource()
         defer { if started { url.stopAccessingSecurityScopedResource() } }
         var isDir: ObjCBool = false
         guard FileManager.default.fileExists(atPath: url.path, isDirectory: &isDir),
@@ -501,6 +548,9 @@ final class UploadEngine: ObservableObject {
             // generation, so callbacks from previously cancelled tasks
             // are ignored.
             job.attempts = [:]
+            job.prepareAttempts = [:]
+            job.consecutivePrepareFailures = 0
+            deferredPrepareUntil = [:]
             job.halted = false
             job.generation = (job.generation ?? 0) + 1
             self.job = job
@@ -648,6 +698,8 @@ final class UploadEngine: ObservableObject {
         for task in activeTasks.values { task.cancel() }
         activeTasks = [:]
         activeParts = [:]
+        prepareQueue = []
+        deferredPrepareUntil = [:]
         inFlight = [:]
         Self.deleteAllPartFiles()
         isUploading = false
@@ -862,38 +914,133 @@ final class UploadEngine: ObservableObject {
             return
         }
         isUploading = true
+        let now = Date()
+        var filled = false
         for number in missing {
             if activeParts.count >= Self.maxConcurrentParts { break }
             if activeParts[number] != nil { continue }
+            // A part waiting out a prepare backoff does not hold a slot;
+            // later missing parts upload meanwhile.
+            if let until = deferredPrepareUntil[number], until > now {
+                continue
+            }
+            deferredPrepareUntil[number] = nil
             activeParts[number] = currentGeneration
-            prepareAndUpload(part: number, generation: currentGeneration)
+            filled = true
+            schedulePrepare(part: number, generation: currentGeneration)
+        }
+        if !filled, activeParts.isEmpty,
+           let nextRetry = deferredPrepareUntil.values.min() {
+            let wait = max(1, Int(nextRetry.timeIntervalSinceNow.rounded()))
+            statusText = "分片准备失败，\(wait) 秒后自动重试（进度已保存）"
+        }
+    }
+
+    /// Queue a part for slicing. At most maxConcurrentPrepares slices run
+    /// at once (upload concurrency stays 8): 8 parallel 64MiB
+    /// read+write+SHA256 jobs in a background wake was the fragile part.
+    private func schedulePrepare(part number: Int, generation: Int) {
+        if prepareQueue.contains(where: { $0.number == number
+                                           && $0.generation == generation }) {
+            return
+        }
+        prepareQueue.append((number: number, generation: generation))
+        pumpPrepareQueue()
+    }
+
+    private func pumpPrepareQueue() {
+        while preparingCount < Self.maxConcurrentPrepares,
+              !prepareQueue.isEmpty {
+            let next = prepareQueue.removeFirst()
+            guard next.generation == currentGeneration,
+                  job?.halted != true, stopIntent == .none,
+                  activeParts[next.number] == next.generation else {
+                continue
+            }
+            startPrepare(part: next.number, generation: next.generation)
         }
     }
 
     /// Slice one part to a temp file (streaming, hashing as we go), then
-    /// enqueue it as a background upload task, freshly signed.
-    private func prepareAndUpload(part number: Int, generation: Int,
-                                  prepareAttempt: Int = 1) {
+    /// enqueue it as a background upload task, freshly signed. The whole
+    /// prepare+enqueue runs under a background-task assertion so a
+    /// background wake has time to finish slicing 64MiB and enqueue.
+    private func startPrepare(part number: Int, generation: Int) {
         guard let job, let uploadID = job.uploadID, let fileURL = selectedURL else {
             activeParts[number] = nil
             return
         }
+        preparingCount += 1
+        let assertionKey = "\(generation)-\(number)-\(UUID().uuidString)"
+        beginPrepareAssertion(key: assertionKey)
         let offset = Int64(number - 1) * job.partSize
         let length = job.sizeOfPart(number)
         let partFile = Self.partFileURL(number: number, generation: generation)
-        Task.detached(priority: .utility) { [weak self] in
+        // Space pre-check with real numbers, before slicing.
+        if let free = Self.freeSpaceBytes(), free < length + 64 * 1024 * 1024 {
+            finishPrepare(part: number, generation: generation,
+                          assertionKey: assertionKey,
+                          result: .failure(R2Error(message:
+                            "准备分片失败（建临时文件阶段）：剩余空间 "
+                            + "\(Self.formatBytes(free))，第 \(number) 片需要 "
+                            + "\(Self.formatBytes(length)) 加 64MiB 余量")))
+            return
+        }
+        Task.detached(priority: .userInitiated) { [weak self] in
+            let result: Result<String, Error>
             do {
-                let hash = try Self.preparePartFile(source: fileURL, offset: offset,
-                                                    length: length, destination: partFile)
-                await self?.enqueuePreparedPart(number: number, generation: generation,
-                                                uploadID: uploadID, partFile: partFile,
-                                                payloadHash: hash, length: length)
+                result = .success(try Self.preparePartFile(
+                    source: fileURL, offset: offset,
+                    length: length, destination: partFile))
             } catch {
-                let message = (error as? R2Error)?.message ?? error.localizedDescription
-                await self?.handlePrepareFailure(part: number, generation: generation,
-                                                 message: message,
-                                                 attempt: prepareAttempt)
+                result = .failure(error)
             }
+            await self?.finishPrepare(part: number, generation: generation,
+                                      assertionKey: assertionKey,
+                                      result: result,
+                                      uploadID: uploadID,
+                                      partFile: partFile, length: length)
+        }
+    }
+
+    private func finishPrepare(part number: Int, generation: Int,
+                               assertionKey: String,
+                               result: Result<String, Error>,
+                               uploadID: String? = nil,
+                               partFile: URL? = nil, length: Int64 = 0) {
+        preparingCount = max(0, preparingCount - 1)
+        defer {
+            endPrepareAssertion(key: assertionKey)
+            pumpPrepareQueue()
+        }
+        switch result {
+        case .success(let hash):
+            guard let uploadID, let partFile else { return }
+            enqueuePreparedPart(number: number, generation: generation,
+                                uploadID: uploadID, partFile: partFile,
+                                payloadHash: hash, length: length)
+        case .failure(let error):
+            let message = (error as? R2Error)?.message
+                ?? error.localizedDescription
+            handlePrepareFailure(part: number, generation: generation,
+                                 message: message)
+        }
+    }
+
+    private func beginPrepareAssertion(key: String) {
+        let id = UIApplication.shared.beginBackgroundTask(
+            withName: "com.sry.r2uploader.prepare") { [weak self] in
+            Task { @MainActor in self?.endPrepareAssertion(key: key) }
+        }
+        if id != .invalid {
+            prepareAssertions[key] = id
+        }
+    }
+
+    private func endPrepareAssertion(key: String) {
+        if let id = prepareAssertions.removeValue(forKey: key),
+           id != .invalid {
+            UIApplication.shared.endBackgroundTask(id)
         }
     }
 
@@ -915,6 +1062,14 @@ final class UploadEngine: ObservableObject {
             failUpload(message: "后台上传会话创建失败，进度已保存，可继续上传")
             return
         }
+        // A successful prepare clears the consecutive-failure streak and
+        // the persisted last prepare error.
+        job.consecutivePrepareFailures = 0
+        job.prepareAttempts?[String(number)] = nil
+        if job.lastPrepareError != nil {
+            job.lastPrepareError = nil
+            if errorText?.contains("准备") == true { errorText = nil }
+        }
         // Count the attempt before enqueueing and persist it, so the retry
         // budget survives background relaunches.
         var attempts = job.attempts ?? [:]
@@ -931,41 +1086,74 @@ final class UploadEngine: ObservableObject {
         activeTasks[number] = task
         isUploading = true
         task.resume()
+        fillSlots()
     }
 
+    /// One part failing to prepare must not halt the whole upload (the
+    /// 1.5 logic did, after 3 retries): show the full error immediately,
+    /// release the slot, defer only this part with growing backoff, and
+    /// let other missing parts keep uploading. Halt only after many
+    /// consecutive prepare failures, or when the source is gone.
     private func handlePrepareFailure(part number: Int, generation: Int,
-                                      message: String, attempt: Int) {
+                                      message: String) {
         guard generation == currentGeneration, activeParts[number] == generation else {
             Self.deletePartFile(number: number, generation: generation)
             return
         }
         Self.deletePartFile(number: number, generation: generation)
-        // A single prepare failure (e.g. the source copy was briefly
-        // unreadable while the device was locked) must not halt the whole
-        // upload: re-resolve the bookmark, verify the source, back off and
-        // retry up to 3 attempts before giving up.
-        if attempt < 3, job?.halted != true, stopIntent == .none {
-            statusText = "第 \(number) 片准备失败，正在重试（\(attempt)/3）…"
-            let delay = UInt64(attempt * 2) // 2s, 4s
-            Task { [weak self] in
-                try? await Task.sleep(nanoseconds: delay * 1_000_000_000)
-                guard let self, generation == self.currentGeneration,
-                      self.job?.halted != true, self.stopIntent == .none,
-                      self.activeParts[number] == generation else { return }
-                if self.selectedURL == nil
-                    || Self.fileSize(of: self.selectedURL!) != self.job?.fileSize {
-                    self.resolveBookmark()
-                }
-                guard self.selectedURL != nil, !self.needsReselect else {
-                    self.failUpload(message: "第 \(number) 片准备失败：\(message)")
-                    return
-                }
-                self.prepareAndUpload(part: number, generation: generation,
-                                      prepareAttempt: attempt + 1)
-            }
+        activeParts[number] = nil
+        inFlight[number] = nil
+
+        var current = job
+        let attempt = (current?.prepareAttempts?[String(number)] ?? 0) + 1
+        var prepareAttempts = current?.prepareAttempts ?? [:]
+        prepareAttempts[String(number)] = attempt
+        current?.prepareAttempts = prepareAttempts
+        let consecutive = (current?.consecutivePrepareFailures ?? 0) + 1
+        current?.consecutivePrepareFailures = consecutive
+        let fullMessage = "第 \(number) 片准备失败（第 \(attempt) 次，连续 \(consecutive) 次）：\(message)"
+        current?.lastPrepareError = fullMessage
+        if let current {
+            job = current
+            saveJob()
+        }
+        // Visible immediately, not only after the final retry.
+        errorText = fullMessage
+        updateDiagnostics()
+
+        if job?.halted == true || stopIntent != .none { return }
+
+        // Source confirmed gone: stop fast and ask for a re-select,
+        // progress stays saved.
+        if selectedURL == nil { resolveBookmark() }
+        let sourceExists = selectedURL.map {
+            FileManager.default.fileExists(atPath: $0.path)
+        } ?? false
+        if !sourceExists || message.contains("文件不存在") {
+            needsReselect = true
+            failUpload(message: fullMessage
+                       + "。App 内的文件副本已不存在，请重新选择同一文件续传，进度已保存")
             return
         }
-        failUpload(message: "第 \(number) 片准备失败（已重试 \(attempt) 次）：\(message)")
+        if consecutive >= Self.maxConsecutivePrepareFailures {
+            failUpload(message: fullMessage
+                       + "。连续准备失败 \(consecutive) 次已停止，进度已保存，可点继续上传重试")
+            return
+        }
+        // Defer only this part: 5s, 10s, 20s, 40s, then capped at 60s.
+        let delay = min(60.0, 5.0 * pow(2.0, Double(min(attempt - 1, 4))))
+        deferredPrepareUntil[number] = Date().addingTimeInterval(delay)
+        statusText = "第 \(number) 片准备失败，\(Int(delay)) 秒后重试，其他分片继续上传"
+        Task { [weak self] in
+            try? await Task.sleep(nanoseconds: UInt64(delay * 1_000_000_000))
+            guard let self, generation == self.currentGeneration,
+                  self.job?.halted != true, self.stopIntent == .none else {
+                return
+            }
+            self.fillSlots()
+        }
+        // Fill the freed slot with another missing part right away.
+        fillSlots()
     }
 
     private func handlePartProgress(part number: Int, generation: Int, sent: Int64) {
@@ -998,6 +1186,7 @@ final class UploadEngine: ObservableObject {
                 job.completed.sort { $0.number < $1.number }
             }
             job.attempts?[String(number)] = nil
+            job.consecutivePrepareFailures = 0
             self.job = job
             saveJob()
             refreshSentBytes()
@@ -1047,7 +1236,7 @@ final class UploadEngine: ObservableObject {
                 guard let self, generation == self.currentGeneration,
                       self.job?.halted != true, self.stopIntent == .none,
                       self.activeParts[number] == generation else { return }
-                self.prepareAndUpload(part: number, generation: generation)
+                self.schedulePrepare(part: number, generation: generation)
             }
             refreshSentBytes()
             return
@@ -1229,15 +1418,60 @@ final class UploadEngine: ObservableObject {
             ofItemAtPath: url.path)
     }
 
+    private nonisolated static let ensuredDirectoryLock = NSLock()
+    private nonisolated(unsafe) static var ensuredDirectoryPaths: Set<String> = []
+
+    /// Create + protect a directory once per launch. partFileURL() used
+    /// to call this on every part, so 8 parallel prepares kept
+    /// re-creating the directory and rewriting its attributes.
     @discardableResult
     nonisolated static func ensureProtectedDirectory(_ dir: URL) -> URL {
+        ensuredDirectoryLock.lock()
+        defer { ensuredDirectoryLock.unlock() }
+        if ensuredDirectoryPaths.contains(dir.path),
+           FileManager.default.fileExists(atPath: dir.path) {
+            return dir
+        }
         try? FileManager.default.createDirectory(
             at: dir, withIntermediateDirectories: true,
             attributes: [.protectionKey:
                             FileProtectionType.completeUntilFirstUserAuthentication])
         applyBackgroundProtection(r2Directory)
         applyBackgroundProtection(dir)
+        ensuredDirectoryPaths.insert(dir.path)
         return dir
+    }
+
+    nonisolated static func protectionDescription(_ url: URL?) -> String {
+        guard let url else { return "无" }
+        let attrs = try? FileManager.default.attributesOfItem(atPath: url.path)
+        let protection = attrs?[.protectionKey] as? FileProtectionType
+        return protection?.rawValue ?? "未知"
+    }
+
+    nonisolated static func freeSpaceBytes() -> Int64? {
+        let values = try? r2Directory.resourceValues(
+            forKeys: [.volumeAvailableCapacityForImportantUsageKey])
+        if let capacity = values?.volumeAvailableCapacityForImportantUsage {
+            return capacity
+        }
+        let attrs = try? FileManager.default.attributesOfFileSystem(
+            forPath: NSHomeDirectory())
+        return (attrs?[.systemFreeSize] as? NSNumber)?.int64Value
+    }
+
+    /// Read back the actual protection classes so a failure screenshot
+    /// shows whether completeUntilFirstUserAuthentication really stuck.
+    func updateDiagnostics() {
+        var pieces: [String] = []
+        if let selectedURL {
+            pieces.append("源文件保护 \(Self.protectionDescription(selectedURL))")
+        }
+        pieces.append("任务文件保护 \(Self.protectionDescription(Self.jobFileURL))")
+        if let free = Self.freeSpaceBytes() {
+            pieces.append("剩余空间 \(Self.formatBytes(free))")
+        }
+        diagnosticText = "诊断：" + pieces.joined(separator: "；")
     }
 
     /// Move a sandbox picker copy into source/ (same-volume rename, no
@@ -1293,7 +1527,11 @@ final class UploadEngine: ObservableObject {
     nonisolated static func preparePartFile(source: URL, offset: Int64,
                                             length: Int64,
                                             destination: URL) throws -> String {
-        let started = source.startAccessingSecurityScopedResource()
+        // The source is our own sandbox copy: no security-scoped access
+        // needed, and concurrent start/stop on the same URL from several
+        // prepares can unbalance the access count and fail opens.
+        let started = !isSandboxCopy(source)
+            && source.startAccessingSecurityScopedResource()
         defer { if started { source.stopAccessingSecurityScopedResource() } }
         let reader: FileHandle
         do {
@@ -1301,8 +1539,9 @@ final class UploadEngine: ObservableObject {
         } catch {
             let nsError = error as NSError
             let exists = FileManager.default.fileExists(atPath: source.path)
-            throw R2Error(message: "读取文件失败：无法打开 \(source.lastPathComponent)"
+            throw R2Error(message: "准备失败（打开源阶段）：无法打开 \(source.lastPathComponent)"
                           + "（\(exists ? "文件存在，可能是锁屏数据保护/权限" : "文件不存在")"
+                          + "，保护等级 \(protectionDescription(source))"
                           + "，\(nsError.domain) \(nsError.code)）")
         }
         defer { try? reader.close() }
@@ -1310,7 +1549,7 @@ final class UploadEngine: ObservableObject {
             try reader.seek(toOffset: UInt64(offset))
         } catch {
             let nsError = error as NSError
-            throw R2Error(message: "读取文件失败：定位 \(source.lastPathComponent) "
+            throw R2Error(message: "准备失败（定位源阶段）：定位 \(source.lastPathComponent) "
                           + "第 \(offset) 字节失败（\(nsError.domain) \(nsError.code)）")
         }
         ensureProtectedDirectory(destination.deletingLastPathComponent())
@@ -1322,7 +1561,9 @@ final class UploadEngine: ObservableObject {
                 attributes: [.protectionKey:
                                 FileProtectionType.completeUntilFirstUserAuthentication])
             else {
-                throw R2Error(message: "创建分片临时文件失败，检查手机剩余空间")
+                throw R2Error(message: "准备失败（建临时文件阶段）：创建分片临时文件失败"
+                              + "（剩余空间 \(freeSpaceBytes().map { formatBytes($0) } ?? "未知")"
+                              + "，本片需要 \(formatBytes(length))）")
             }
             applyBackgroundProtection(destination)
             writer = try FileHandle(forWritingTo: destination)
@@ -1330,8 +1571,10 @@ final class UploadEngine: ObservableObject {
             throw err
         } catch {
             let nsError = error as NSError
-            throw R2Error(message: "创建分片临时文件失败（\(nsError.domain) "
-                          + "\(nsError.code)），检查手机剩余空间")
+            throw R2Error(message: "准备失败（建临时文件阶段）：\(nsError.domain) "
+                          + "\(nsError.code)，剩余空间 "
+                          + "\(freeSpaceBytes().map { formatBytes($0) } ?? "未知")"
+                          + "，本片需要 \(formatBytes(length))")
         }
         defer { try? writer.close() }
         var hasher = SHA256()
@@ -1344,7 +1587,7 @@ final class UploadEngine: ObservableObject {
             } catch {
                 let nsError = error as NSError
                 try? FileManager.default.removeItem(at: destination)
-                throw R2Error(message: "读取文件失败：读 \(source.lastPathComponent) "
+                throw R2Error(message: "准备失败（读源阶段）：读 \(source.lastPathComponent) "
                               + "失败（\(nsError.domain) \(nsError.code)）")
             }
             if chunk.isEmpty { break }
@@ -1354,14 +1597,16 @@ final class UploadEngine: ObservableObject {
             } catch {
                 let nsError = error as NSError
                 try? FileManager.default.removeItem(at: destination)
-                throw R2Error(message: "写分片临时文件失败（\(nsError.domain) "
-                              + "\(nsError.code)），检查手机剩余空间")
+                throw R2Error(message: "准备失败（写临时文件阶段）：\(nsError.domain) "
+                              + "\(nsError.code)，剩余空间 "
+                              + "\(freeSpaceBytes().map { formatBytes($0) } ?? "未知")"
+                              + "，本片需要 \(formatBytes(length))")
             }
             remaining -= Int64(chunk.count)
         }
         guard remaining == 0 else {
             try? FileManager.default.removeItem(at: destination)
-            throw R2Error(message: "读取文件失败：第 \(offset) 字节处只读到 \(length - remaining)/\(length) 字节，文件可能已变化")
+            throw R2Error(message: "准备失败（读源阶段）：第 \(offset) 字节处只读到 \(length - remaining)/\(length) 字节，文件可能已变化")
         }
         return hasher.finalize().map { String(format: "%02x", $0) }.joined()
     }
