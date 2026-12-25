@@ -78,8 +78,28 @@ struct R2Client {
 
     func signedRequest(method: String, key: String?,
                        query: [(String, String?)] = [], body: Data? = nil) -> URLRequest {
+        signedRequest(method: method, key: key, query: query,
+                      payloadHash: Self.sha256Hex(body ?? Data()), body: body)
+    }
+
+    /// Signed UploadPart request for a part file uploaded by a background
+    /// URLSession: the payload hash was computed while slicing the part to
+    /// disk, so the body itself is never loaded into memory here.
+    func signedUploadPartRequest(key: String, uploadID: String, number: Int,
+                                 payloadHash: String, contentLength: Int64) -> URLRequest {
+        var request = signedRequest(
+            method: "PUT", key: key,
+            query: [("partNumber", String(number)), ("uploadId", uploadID)],
+            payloadHash: payloadHash, body: nil)
+        request.setValue(String(contentLength), forHTTPHeaderField: "Content-Length")
+        request.timeoutInterval = 3600
+        return request
+    }
+
+    private func signedRequest(method: String, key: String?,
+                               query: [(String, String?)],
+                               payloadHash: String, body: Data?) -> URLRequest {
         let payload = body ?? Data()
-        let payloadHash = Self.sha256Hex(payload)
 
         let now = Date()
         let amzFormatter = DateFormatter()
@@ -124,7 +144,7 @@ struct R2Client {
                          + "SignedHeaders=\(signedHeaders), Signature=\(signature)",
                          forHTTPHeaderField: "Authorization")
         if body != nil { request.httpBody = payload }
-        request.timeoutInterval = 120
+        request.timeoutInterval = 300
         return request
     }
 
@@ -289,23 +309,3 @@ struct R2Client {
     }
 }
 
-/// Per-task progress delegate for one UploadPart request.
-final class PartProgressDelegate: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
-    private let onProgress: @Sendable (Int64) -> Void
-    private var lastReported: Int64 = 0
-
-    init(onProgress: @escaping @Sendable (Int64) -> Void) {
-        self.onProgress = onProgress
-    }
-
-    func urlSession(_ session: URLSession, task: URLSessionTask,
-                    didSendBodyData bytesSent: Int64,
-                    totalBytesSent: Int64,
-                    totalBytesExpectedToSend: Int64) {
-        if totalBytesSent - lastReported >= 512 * 1024
-            || totalBytesSent == totalBytesExpectedToSend {
-            lastReported = totalBytesSent
-            onProgress(totalBytesSent)
-        }
-    }
-}

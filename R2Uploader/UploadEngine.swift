@@ -1,5 +1,8 @@
 import Foundation
 import UIKit
+import Combine
+import CryptoKit
+import UserNotifications
 
 struct PartRecord: Codable {
     var number: Int
@@ -9,6 +12,17 @@ struct PartRecord: Codable {
 /// Persisted unfinished upload, so killing the app / pausing / losing the
 /// network never loses the multipart session: resume re-aligns with
 /// ListParts and only sends the missing parts.
+///
+/// `attempts` / `generation` / `halted` are optional so a job.json written
+/// by the foreground-only 1.2 still decodes.
+/// - attempts: per-part enqueue count, so the 5-retry budget survives the
+///   system relaunching the app for background-session events.
+/// - generation: bumped on every pause/cancel/halt/start; background tasks
+///   carry it in taskDescription, so a cancelled task's late callback can
+///   never be mistaken for a freshly enqueued task for the same part.
+/// - halted: paused / failed / merge-failed. A halted job never restarts
+///   itself; only the user tapping 继续 (or a background-session wake for a
+///   non-halted job) drives it again.
 struct UploadJob: Codable {
     var key: String
     var fileName: String
@@ -20,6 +34,9 @@ struct UploadJob: Codable {
     var accountID: String
     var bookmarkData: Data?
     var createdAt: Date
+    var attempts: [String: Int]?
+    var generation: Int?
+    var halted: Bool?
 
     var totalParts: Int {
         fileSize == 0 ? 1 : Int((fileSize + partSize - 1) / partSize)
@@ -30,8 +47,84 @@ struct UploadJob: Codable {
     }
 }
 
+/// Delegate for the background URLSession. Lives off the main actor on a
+/// serial queue; every callback hops to the engine on the MainActor.
+/// Response bodies (small S3 XML) are accumulated per task so UploadPart
+/// failures keep their HTTP status + R2 error code/message.
+final class BackgroundSessionDelegate: NSObject, URLSessionDataDelegate,
+                                       @unchecked Sendable {
+    var onProgress: (@Sendable (Int, Int, Int64) -> Void)?
+    var onComplete: (@Sendable (Int, Int, Int?, String?, Data, Error?) -> Void)?
+    var onFinishEvents: (@Sendable () -> Void)?
+
+    private let lock = NSLock()
+    private var bodies: [Int: Data] = [:]
+    private var lastReported: [Int: Int64] = [:]
+
+    /// taskDescription is "part:<number>:<generation>".
+    static func parseTaskDescription(_ text: String?) -> (part: Int, generation: Int)? {
+        guard let text else { return nil }
+        let fields = text.split(separator: ":")
+        guard fields.count == 3, fields[0] == "part",
+              let part = Int(fields[1]), let generation = Int(fields[2])
+        else { return nil }
+        return (part, generation)
+    }
+
+    func urlSession(_ session: URLSession, task: URLSessionTask,
+                    didSendBodyData bytesSent: Int64,
+                    totalBytesSent: Int64,
+                    totalBytesExpectedToSend: Int64) {
+        guard let parsed = Self.parseTaskDescription(task.taskDescription) else { return }
+        lock.lock()
+        let last = lastReported[task.taskIdentifier] ?? 0
+        let shouldReport = totalBytesSent - last >= 512 * 1024
+            || totalBytesSent == totalBytesExpectedToSend
+        if shouldReport { lastReported[task.taskIdentifier] = totalBytesSent }
+        lock.unlock()
+        if shouldReport {
+            onProgress?(parsed.part, parsed.generation, totalBytesSent)
+        }
+    }
+
+    func urlSession(_ session: URLSession, dataTask: URLSessionDataTask,
+                    didReceive data: Data) {
+        lock.lock()
+        bodies[dataTask.taskIdentifier, default: Data()].append(data)
+        lock.unlock()
+    }
+
+    func urlSession(_ session: URLSession, task: URLSessionTask,
+                    didCompleteWithError error: Error?) {
+        lock.lock()
+        let body = bodies.removeValue(forKey: task.taskIdentifier) ?? Data()
+        lastReported[task.taskIdentifier] = nil
+        lock.unlock()
+        guard let parsed = Self.parseTaskDescription(task.taskDescription) else { return }
+        let http = task.response as? HTTPURLResponse
+        onComplete?(parsed.part, parsed.generation, http?.statusCode,
+                    http?.value(forHTTPHeaderField: "ETag"), body, error)
+    }
+
+    func urlSessionDidFinishEvents(forBackgroundURLSession session: URLSession) {
+        onFinishEvents?()
+    }
+}
+
+/// Multipart upload engine. Control-plane calls (Create/ListParts/Complete/
+/// Head) run in the foreground or under a background-task assertion; the
+/// parts themselves are upload tasks on a background URLSession, so they
+/// keep going with the screen locked or the app in the background, and the
+/// system relaunches the app to deliver completions. Manually swiping the
+/// app away cancels background tasks (system behaviour): the job stays
+/// persisted and 继续 resumes it.
 @MainActor
 final class UploadEngine: ObservableObject {
+    static let shared = UploadEngine()
+    static let backgroundSessionID = "com.sry.r2uploader.background"
+    private static let maxConcurrentParts = 4
+    private static let maxPartAttempts = 5
+
     @Published var job: UploadJob?
     @Published var selectedName: String?
     @Published var selectedSize: Int64 = 0
@@ -50,12 +143,27 @@ final class UploadEngine: ObservableObject {
     private var selectedURL: URL?
     private var accessingURL: URL?
     private var runTask: Task<Void, Never>?
+    private var completeTask: Task<Void, Never>?
+    private var completing = false
     private enum StopIntent { case none, pause, cancel }
     private var stopIntent: StopIntent = .none
     private var inFlight: [Int: Int64] = [:]
     private var speedSamples: [(Date, Int64)] = []
     private var pendingConfig: R2Config?
     private var pendingKey: String?
+
+    // Background session state.
+    private var bgSession: URLSession?
+    private var bgDelegate: BackgroundSessionDelegate?
+    /// part number -> generation that owns the slot (preparing, in flight,
+    /// or waiting out a retry backoff).
+    private var activeParts: [Int: Int] = [:]
+    private var activeTasks: [Int: URLSessionUploadTask] = [:]
+    private var didClaimTasks = false
+    private var pendingFill = false
+    private var backgroundWakePending = false
+    private var backgroundCompletionHandler: (() -> Void)?
+    private var assertionID: UIBackgroundTaskIdentifier = .invalid
 
     var totalBytes: Int64 { job?.fileSize ?? selectedSize }
     var doneParts: Int { job?.completed.count ?? 0 }
@@ -65,6 +173,7 @@ final class UploadEngine: ObservableObject {
         return min(1, Double(sentBytes) / Double(totalBytes))
     }
     var hasUnfinishedJob: Bool { job != nil && !isUploading }
+    private var currentGeneration: Int { job?.generation ?? 0 }
 
     init() {
         job = Self.loadJob()
@@ -77,6 +186,137 @@ final class UploadEngine: ObservableObject {
                 statusText = "有未完成的上传，但原文件已无法自动打开，请重新选择同一文件续传"
             }
             refreshSentBytes()
+        }
+        ensureBackgroundSession()
+        claimTasks(reason: .coldLaunch)
+    }
+
+    // MARK: - Background session plumbing
+
+    func ensureBackgroundSession() {
+        guard bgSession == nil else { return }
+        let config = URLSessionConfiguration.background(
+            withIdentifier: Self.backgroundSessionID)
+        config.sessionSendsLaunchEvents = true
+        config.isDiscretionary = false
+        config.waitsForConnectivity = true
+        config.timeoutIntervalForRequest = 3600
+        config.timeoutIntervalForResource = 7 * 24 * 3600
+        config.httpMaximumConnectionsPerHost = Self.maxConcurrentParts
+        let delegate = BackgroundSessionDelegate()
+        delegate.onProgress = { [weak self] part, generation, sent in
+            Task { @MainActor in
+                self?.handlePartProgress(part: part, generation: generation, sent: sent)
+            }
+        }
+        delegate.onComplete = { [weak self] part, generation, status, etag, body, error in
+            Task { @MainActor in
+                self?.handlePartComplete(part: part, generation: generation,
+                                         status: status, etag: etag,
+                                         body: body, error: error)
+            }
+        }
+        delegate.onFinishEvents = { [weak self] in
+            Task { @MainActor in self?.handleBackgroundEventsFinished() }
+        }
+        let queue = OperationQueue()
+        queue.maxConcurrentOperationCount = 1
+        queue.name = "com.sry.r2uploader.background-delegate"
+        bgDelegate = delegate
+        bgSession = URLSession(configuration: config, delegate: delegate,
+                               delegateQueue: queue)
+    }
+
+    /// Called by the AppDelegate when the system relaunches us for
+    /// background-session events. The completion handler must be called
+    /// once urlSessionDidFinishEvents fires.
+    func noteBackgroundWake(completionHandler: @escaping () -> Void) {
+        backgroundCompletionHandler = completionHandler
+        backgroundWakePending = true
+        ensureBackgroundSession()
+        claimTasks(reason: .backgroundWake)
+    }
+
+    private func handleBackgroundEventsFinished() {
+        let handler = backgroundCompletionHandler
+        backgroundCompletionHandler = nil
+        handler?()
+    }
+
+    /// App returned to the foreground: re-claim tasks (calibrating progress
+    /// from countOfBytesSent) and top up slots if an upload was running.
+    func appBecameActive() {
+        ensureBackgroundSession()
+        claimTasks(reason: .foregroundReturn)
+    }
+
+    private enum ClaimReason { case coldLaunch, foregroundReturn, backgroundWake }
+
+    private func claimTasks(reason: ClaimReason) {
+        guard let session = bgSession else { return }
+        session.getAllTasks { [weak self] tasks in
+            Task { @MainActor in
+                self?.applyClaimedTasks(tasks, reason: reason)
+            }
+        }
+    }
+
+    private func applyClaimedTasks(_ tasks: [URLSessionTask], reason: ClaimReason) {
+        didClaimTasks = true
+        let completedNumbers = Set(job?.completed.map(\.number) ?? [])
+        for task in tasks {
+            guard let uploadTask = task as? URLSessionUploadTask,
+                  let parsed = BackgroundSessionDelegate
+                    .parseTaskDescription(task.taskDescription) else { continue }
+            let usable = job != nil
+                && job?.halted != true
+                && parsed.generation == currentGeneration
+                && !completedNumbers.contains(parsed.part)
+                && (task.state == .running || task.state == .suspended)
+            if usable {
+                activeParts[parsed.part] = parsed.generation
+                activeTasks[parsed.part] = uploadTask
+                if let job {
+                    inFlight[parsed.part] = min(task.countOfBytesSent,
+                                                 job.sizeOfPart(parsed.part))
+                }
+            } else if task.state == .completed, job != nil,
+                      job?.halted != true,
+                      parsed.generation == currentGeneration,
+                      !completedNumbers.contains(parsed.part) {
+                // Finished on the server side, completion callback not yet
+                // delivered: hold the slot so fillSlots cannot enqueue a
+                // duplicate of this part. The callback clears it.
+                activeParts[parsed.part] = parsed.generation
+            } else if task.state == .running || task.state == .suspended {
+                // Stray task: no job, halted job, or stale generation.
+                task.cancel()
+                Self.deletePartFile(number: parsed.part, generation: parsed.generation)
+            }
+        }
+        if !activeParts.isEmpty, job != nil {
+            isUploading = true
+            if statusText.isEmpty || statusText.hasPrefix("有未完成的上传") {
+                statusText = "后台上传中（共 \(totalParts) 片，并发 4），锁屏/切后台会继续"
+            }
+            speedSamples = [(Date(), sentBytes)]
+            refreshSentBytes()
+        }
+        // Cold launch alone never auto-starts an upload (e.g. after the
+        // user swiped the app away). A background-session wake, a fill
+        // deferred until claiming finished, or returning to the foreground
+        // with an upload already running may top up the slots.
+        let shouldFill = pendingFill
+            || backgroundWakePending
+            || (reason == .foregroundReturn && isUploading)
+        pendingFill = false
+        backgroundWakePending = false
+        if shouldFill, let job, job.halted != true, job.uploadID != nil {
+            if selectedURL == nil { resolveBookmark() }
+            if selectedURL != nil, !needsReselect {
+                isUploading = true
+                fillSlots()
+            }
         }
     }
 
@@ -207,7 +447,8 @@ final class UploadEngine: ObservableObject {
             errorText = "请先在设置里填好 Account ID、桶名、Access Key ID 和 Secret Access Key"
             return
         }
-        if let job {
+        requestNotificationPermission()
+        if var job {
             guard job.bucket == config.bucket, job.accountID == config.accountID else {
                 errorText = "未完成任务属于桶 \(job.bucket)，与当前配置不一致。改回原配置续传，或取消该任务。"
                 return
@@ -218,6 +459,14 @@ final class UploadEngine: ObservableObject {
                 errorText = "原文件无法自动打开，请重新选择同一文件（\(job.fileName)）再继续"
                 return
             }
+            // A manual continue gets a fresh retry budget and a new
+            // generation, so callbacks from previously cancelled tasks
+            // are ignored.
+            job.attempts = [:]
+            job.halted = false
+            job.generation = (job.generation ?? 0) + 1
+            self.job = job
+            saveJob()
             run(config: config)
             return
         }
@@ -286,7 +535,8 @@ final class UploadEngine: ObservableObject {
         job = UploadJob(key: key, fileName: name, fileSize: selectedSize,
                         partSize: partSize, uploadID: nil, completed: [],
                         bucket: config.bucket, accountID: config.accountID,
-                        bookmarkData: makeBookmark(url), createdAt: Date())
+                        bookmarkData: makeBookmark(url), createdAt: Date(),
+                        attempts: [:], generation: 1, halted: false)
         saveJob()
         sentBytes = 0
         run(config: config)
@@ -294,17 +544,27 @@ final class UploadEngine: ObservableObject {
 
     func pause() {
         guard isUploading else { return }
+        if completing {
+            statusText = "正在合并分片，无法暂停，马上就好"
+            return
+        }
         stopIntent = .pause
-        statusText = "正在暂停…"
+        haltUploading()
         runTask?.cancel()
+        statusText = "已暂停，进度已保存，可继续上传"
     }
 
     func cancelJob(config: R2Config) {
+        if completing {
+            statusText = "正在合并分片，无法取消，马上就好"
+            return
+        }
         Task { [weak self] in
             guard let self, self.job != nil else { return }
-            if self.isUploading {
+            if self.isUploading || self.runTask != nil {
                 self.stopIntent = .cancel
                 self.statusText = "正在取消…"
+                self.haltUploading()
                 self.runTask?.cancel()
                 await self.runTask?.value
             }
@@ -316,6 +576,11 @@ final class UploadEngine: ObservableObject {
                     let client = R2Client(config: config.trimmed)
                     try await client.abortMultipartUpload(key: job.key, uploadID: uploadID)
                 } catch {
+                    if var retained = self.job {
+                        retained.halted = true
+                        self.job = retained
+                        self.saveJob()
+                    }
                     self.errorText = "取消服务器分片失败，未完成任务已保留，可再点取消重试："
                         + ((error as? R2Error)?.message ?? error.localizedDescription)
                     return
@@ -326,12 +591,37 @@ final class UploadEngine: ObservableObject {
         }
     }
 
+    /// Stop all background part tasks and mark the job halted. Completed
+    /// parts stay recorded; in-flight part files are deleted. Generation
+    /// bump makes the cancelled tasks' callbacks no-ops.
+    private func haltUploading() {
+        if var job {
+            job.halted = true
+            job.generation = (job.generation ?? 0) + 1
+            self.job = job
+            saveJob()
+        }
+        for task in activeTasks.values { task.cancel() }
+        activeTasks = [:]
+        activeParts = [:]
+        inFlight = [:]
+        Self.deleteAllPartFiles()
+        isUploading = false
+        speedBytesPerSec = 0
+        etaSeconds = nil
+        refreshSentBytes()
+    }
+
     private func clearJob() {
         // Only reached on cancel, after any running upload has stopped.
         let copyURL = selectedURL
         job = nil
         Self.deleteJobFile()
+        Self.deleteAllPartFiles()
+        activeParts = [:]
+        activeTasks = [:]
         inFlight = [:]
+        isUploading = false
         sentBytes = 0
         speedBytesPerSec = 0
         etaSeconds = nil
@@ -343,29 +633,28 @@ final class UploadEngine: ObservableObject {
         if let copyURL { Self.deleteSandboxCopy(copyURL) }
     }
 
-    // MARK: - Upload execution
+    // MARK: - Control plane (foreground / assertion)
 
     private func run(config: R2Config) {
         stopIntent = .none
         isUploading = true
-        UIApplication.shared.isIdleTimerDisabled = true
+        ensureBackgroundSession()
         runTask = Task { [weak self] in
-            await self?.execute(config: config)
+            await self?.executeControl(config: config)
         }
     }
 
-    private func execute(config: R2Config) async {
-        defer {
+    /// Create/align the multipart session, then hand the parts to the
+    /// background session and return. Completion of the whole upload is
+    /// driven by delegate callbacks, not by this task.
+    private func executeControl(config: R2Config) async {
+        defer { runTask = nil }
+        guard var job, selectedURL != nil else {
             isUploading = false
-            UIApplication.shared.isIdleTimerDisabled = false
-            runTask = nil
-            inFlight = [:]
-            refreshSentBytes()
-        }
-        guard var job, let fileURL = selectedURL else {
             errorText = "文件不可用，请重新选择"
             return
         }
+        let generation = currentGeneration
         let client = R2Client(config: config)
         do {
             if job.fileSize == 0 {
@@ -380,6 +669,8 @@ final class UploadEngine: ObservableObject {
                 statusText = "与服务器对齐已传分片…"
                 do {
                     let serverParts = try await client.listParts(key: job.key, uploadID: uploadID)
+                    guard generation == currentGeneration, self.job != nil else { return }
+                    job = self.job ?? job
                     job.completed = serverParts
                         .filter { $0.key >= 1 && $0.key <= job.totalParts }
                         .map { PartRecord(number: $0.key, etag: $0.value) }
@@ -388,7 +679,9 @@ final class UploadEngine: ObservableObject {
                     saveJob()
                     refreshSentBytes()
                 } catch let err as R2Error where err.code == "NoSuchUpload" {
+                    guard generation == currentGeneration, self.job != nil else { return }
                     statusText = "服务器上的分片会话已失效，重新开始分片上传"
+                    job = self.job ?? job
                     job.uploadID = nil
                     job.completed = []
                     self.job = job
@@ -398,43 +691,22 @@ final class UploadEngine: ObservableObject {
             }
             if job.uploadID == nil {
                 statusText = "创建分片上传…"
-                job.uploadID = try await client.createMultipartUpload(key: job.key)
+                let uploadID = try await client.createMultipartUpload(key: job.key)
+                guard generation == currentGeneration, var current = self.job else { return }
+                current.uploadID = uploadID
+                job = current
                 self.job = job
                 saveJob()
             }
-            guard let uploadID = job.uploadID else {
-                throw R2Error(message: "创建分片上传失败：没有 UploadId")
-            }
-
-            let doneNumbers = Set(job.completed.map(\.number))
-            let missing = (1...job.totalParts).filter { !doneNumbers.contains($0) }
-            statusText = missing.isEmpty ? "分片已全部传完，正在合并…"
-                : "上传中（共 \(job.totalParts) 片，并发 4）…"
+            guard stopIntent == .none, generation == currentGeneration else { return }
             speedSamples = [(Date(), sentBytes)]
-
-            if !missing.isEmpty {
-                try await uploadMissing(missing, job: job, fileURL: fileURL,
-                                        client: client, uploadID: uploadID)
-                guard let updated = self.job else { return }
-                job = updated
-            }
-
-            guard job.completed.count == job.totalParts else {
-                throw R2Error(message: "分片未传完（\(job.completed.count)/\(job.totalParts)），已保留进度")
-            }
-            statusText = "合并分片…"
-            do {
-                try await client.completeMultipartUpload(
-                    key: job.key, uploadID: uploadID,
-                    parts: job.completed.map { ($0.number, $0.etag) })
-            } catch let err as R2Error where err.code == "NoSuchUpload" {
-                // A previous Complete may have succeeded while its response
-                // was lost; the object check below decides.
-                statusText = "合并会话已结束，核对文件…"
-            }
-            try await verify(client: client, job: job)
-            finishSuccess(job: job)
+            let missing = missingParts()
+            statusText = missing.isEmpty
+                ? "分片已全部传完，正在合并…"
+                : "后台上传中（共 \(job.totalParts) 片，并发 4），锁屏/切后台会继续"
+            fillSlots()
         } catch {
+            guard generation == currentGeneration else { return }
             switch stopIntent {
             case .pause:
                 statusText = "已暂停，进度已保存，可继续上传"
@@ -444,11 +716,20 @@ final class UploadEngine: ObservableObject {
                 if Task.isCancelled {
                     statusText = "已暂停，进度已保存，可继续上传"
                 } else {
-                    errorText = (error as? R2Error)?.message ?? error.localizedDescription
+                    let message = (error as? R2Error)?.message ?? error.localizedDescription
+                    errorText = message
                     statusText = "上传中断，进度已保存，可继续上传"
+                    if var current = self.job {
+                        current.halted = true
+                        self.job = current
+                    }
+                    sendNotification(title: "R2上传失败",
+                                     body: "\(job.fileName)：\(message)")
                 }
             }
+            isUploading = false
             saveJob()
+            refreshSentBytes()
         }
     }
 
@@ -470,63 +751,356 @@ final class UploadEngine: ObservableObject {
         sentBytes = job.fileSize
         speedBytesPerSec = 0
         etaSeconds = nil
+        isUploading = false
+        completing = false
         self.job = nil
         Self.deleteJobFile()
+        Self.deleteAllPartFiles()
+        activeParts = [:]
+        activeTasks = [:]
+        inFlight = [:]
         selectedURL = nil
         selectedName = nil
         selectedSize = 0
         stopAccessing()
         if let copyURL { Self.deleteSandboxCopy(copyURL) }
+        sendNotification(title: "R2上传完成",
+                         body: "\(job.fileName)（\(Self.formatBytes(job.fileSize))）已传到桶 \(job.bucket)")
     }
 
-    private func uploadMissing(_ missing: [Int], job: UploadJob, fileURL: URL,
-                               client: R2Client, uploadID: String) async throws {
-        let progressHandler: @Sendable (Int, Int64) -> Void = { [weak self] number, sent in
-            Task { @MainActor in self?.updateInFlight(part: number, sent: sent) }
+    // MARK: - Background part scheduling
+
+    private func missingParts() -> [Int] {
+        guard let job else { return [] }
+        let done = Set(job.completed.map(\.number))
+        return (1...job.totalParts).filter { !done.contains($0) }
+    }
+
+    /// Credentials from the Keychain, bucket/account pinned to the job, so
+    /// a system background wake can keep uploading without UI parameters.
+    private func currentConfigForJob() -> R2Config? {
+        var config = R2Config.load().trimmed
+        if let job {
+            config.bucket = job.bucket
+            config.accountID = job.accountID
         }
-        try await withThrowingTaskGroup(of: (Int, String).self) { group in
-            var index = 0
-            var running = 0
-            while index < missing.count || running > 0 {
-                while running < 4, index < missing.count, stopIntent == .none {
-                    let number = missing[index]
-                    index += 1
-                    running += 1
-                    let offset = Int64(number - 1) * job.partSize
-                    let length = job.sizeOfPart(number)
-                    group.addTask {
-                        let data = try Self.readPart(fileURL: fileURL, offset: offset, length: length)
-                        let etag = try await Self.uploadPartWithRetry(
-                            client: client, key: job.key, uploadID: uploadID,
-                            number: number, data: data,
-                            onProgress: { sent in progressHandler(number, sent) })
-                        return (number, etag)
-                    }
-                }
-                if running == 0 { break }
-                let (number, etag) = try await group.next()!
-                running -= 1
-                inFlight[number] = nil
-                if var current = self.job,
-                   !current.completed.contains(where: { $0.number == number }) {
-                    current.completed.append(PartRecord(number: number, etag: etag))
-                    current.completed.sort { $0.number < $1.number }
-                    self.job = current
-                    saveJob()
-                }
-                refreshSentBytes()
+        guard !config.accessKeyID.isEmpty, !config.secretAccessKey.isEmpty,
+              !config.bucket.isEmpty, !config.accountID.isEmpty else { return nil }
+        return config
+    }
+
+    private func fillSlots() {
+        guard let job, job.halted != true, job.uploadID != nil,
+              stopIntent == .none, !completing else { return }
+        guard didClaimTasks else {
+            // Don't enqueue on top of unclaimed tasks from a previous
+            // launch; claiming will call back into fillSlots.
+            pendingFill = true
+            return
+        }
+        if selectedURL == nil { resolveBookmark() }
+        guard selectedURL != nil, !needsReselect else {
+            needsReselect = true
+            isUploading = false
+            if var current = self.job {
+                current.halted = true
+                self.job = current
+                saveJob()
+            }
+            errorText = "原文件无法自动打开，请重新选择同一文件（\(job.fileName)）再继续"
+            return
+        }
+        let missing = missingParts()
+        if missing.isEmpty {
+            if activeParts.isEmpty {
+                startComplete()
+            }
+            return
+        }
+        isUploading = true
+        for number in missing {
+            if activeParts.count >= Self.maxConcurrentParts { break }
+            if activeParts[number] != nil { continue }
+            activeParts[number] = currentGeneration
+            prepareAndUpload(part: number, generation: currentGeneration)
+        }
+    }
+
+    /// Slice one part to a temp file (streaming, hashing as we go), then
+    /// enqueue it as a background upload task, freshly signed.
+    private func prepareAndUpload(part number: Int, generation: Int) {
+        guard let job, let uploadID = job.uploadID, let fileURL = selectedURL else {
+            activeParts[number] = nil
+            return
+        }
+        let offset = Int64(number - 1) * job.partSize
+        let length = job.sizeOfPart(number)
+        let partFile = Self.partFileURL(number: number, generation: generation)
+        Task.detached(priority: .utility) { [weak self] in
+            do {
+                let hash = try Self.preparePartFile(source: fileURL, offset: offset,
+                                                    length: length, destination: partFile)
+                await self?.enqueuePreparedPart(number: number, generation: generation,
+                                                uploadID: uploadID, partFile: partFile,
+                                                payloadHash: hash, length: length)
+            } catch {
+                let message = (error as? R2Error)?.message ?? error.localizedDescription
+                await self?.handlePrepareFailure(part: number, generation: generation,
+                                                 message: message)
             }
         }
-        if stopIntent != .none {
-            throw R2Error(message: "已取消")
+    }
+
+    private func enqueuePreparedPart(number: Int, generation: Int, uploadID: String,
+                                     partFile: URL, payloadHash: String, length: Int64) {
+        guard generation == currentGeneration, var job, job.halted != true,
+              stopIntent == .none, activeParts[number] == generation else {
+            Self.deletePartFile(number: number, generation: generation)
+            return
+        }
+        guard let config = currentConfigForJob() else {
+            Self.deletePartFile(number: number, generation: generation)
+            failUpload(message: "读不到已保存的密钥，请在设置里重新填写后点继续上传")
+            return
+        }
+        ensureBackgroundSession()
+        guard let session = bgSession else {
+            Self.deletePartFile(number: number, generation: generation)
+            failUpload(message: "后台上传会话创建失败，进度已保存，可继续上传")
+            return
+        }
+        // Count the attempt before enqueueing and persist it, so the retry
+        // budget survives background relaunches.
+        var attempts = job.attempts ?? [:]
+        attempts[String(number)] = (attempts[String(number)] ?? 0) + 1
+        job.attempts = attempts
+        self.job = job
+        saveJob()
+
+        let request = R2Client(config: config).signedUploadPartRequest(
+            key: job.key, uploadID: uploadID, number: number,
+            payloadHash: payloadHash, contentLength: length)
+        let task = session.uploadTask(with: request, fromFile: partFile)
+        task.taskDescription = "part:\(number):\(generation)"
+        activeTasks[number] = task
+        isUploading = true
+        task.resume()
+    }
+
+    private func handlePrepareFailure(part number: Int, generation: Int, message: String) {
+        guard generation == currentGeneration, activeParts[number] == generation else {
+            Self.deletePartFile(number: number, generation: generation)
+            return
+        }
+        failUpload(message: "第 \(number) 片准备失败：\(message)")
+    }
+
+    private func handlePartProgress(part number: Int, generation: Int, sent: Int64) {
+        guard generation == currentGeneration, let job,
+              activeParts[number] == generation else { return }
+        inFlight[number] = min(sent, job.sizeOfPart(number))
+        refreshSentBytes()
+    }
+
+    private func handlePartComplete(part number: Int, generation: Int,
+                                    status: Int?, etag: String?,
+                                    body: Data, error: Error?) {
+        // Late callback from a paused/cancelled/halted generation: ignore,
+        // apart from cleaning its temp file.
+        guard generation == currentGeneration, var job, job.halted != true,
+              stopIntent == .none else {
+            Self.deletePartFile(number: number, generation: generation)
+            return
+        }
+        if activeParts[number] == generation {
+            activeParts[number] = nil
+        }
+        activeTasks[number] = nil
+        inFlight[number] = nil
+        Self.deletePartFile(number: number, generation: generation)
+
+        if error == nil, status == 200, let etag, !etag.isEmpty {
+            if !job.completed.contains(where: { $0.number == number }) {
+                job.completed.append(PartRecord(number: number, etag: etag))
+                job.completed.sort { $0.number < $1.number }
+            }
+            job.attempts?[String(number)] = nil
+            self.job = job
+            saveJob()
+            refreshSentBytes()
+            fillSlots()
+            return
+        }
+
+        // Failure. A cancelled task here means the system stopped it
+        // (e.g. the user swiped the app away): keep progress and wait for
+        // a manual continue instead of auto-retrying.
+        if let urlError = error as? URLError, urlError.code == .cancelled {
+            if var current = self.job {
+                current.halted = true
+                self.job = current
+                saveJob()
+            }
+            if activeParts.isEmpty {
+                isUploading = false
+                statusText = "上传已停止（App 被划掉或系统取消），进度已保存，点继续上传续传"
+            }
+            refreshSentBytes()
+            return
+        }
+
+        let failure: R2Error
+        let retryable: Bool
+        if let status {
+            failure = R2Client.errorFrom(status: status, body: body,
+                                         context: "第 \(number) 片上传")
+            retryable = failure.isRetryable
+                || (status == 403 && Self.isClockSkewCode(failure.code))
+                || (error == nil && status == 200) // 200 without ETag
+        } else {
+            failure = R2Error(message: "第 \(number) 片上传失败："
+                              + (error?.localizedDescription ?? "无 HTTP 响应"))
+            retryable = true
+        }
+
+        let attempts = job.attempts?[String(number)] ?? 0
+        if retryable, attempts < Self.maxPartAttempts {
+            // Keep the slot during backoff; re-slice and re-sign on retry.
+            activeParts[number] = generation
+            statusText = "第 \(number) 片失败，\(attempts)/\(Self.maxPartAttempts) 次后重试…"
+            let backoff = UInt64(1 << max(0, attempts - 1)) // 1, 2, 4, 8 s
+            Task { [weak self] in
+                try? await Task.sleep(nanoseconds: backoff * 1_000_000_000)
+                guard let self, generation == self.currentGeneration,
+                      self.job?.halted != true, self.stopIntent == .none,
+                      self.activeParts[number] == generation else { return }
+                self.prepareAndUpload(part: number, generation: generation)
+            }
+            refreshSentBytes()
+            return
+        }
+        failUpload(message: failure.message
+                   + (retryable ? "（已重试 \(attempts) 次）" : ""))
+    }
+
+    private static func isClockSkewCode(_ code: String?) -> Bool {
+        guard let code else { return false }
+        return code == "RequestTimeTooSkewed"
+            || code == "SignatureDoesNotMatch"
+            || code == "RequestExpired"
+            || code == "ExpiredToken"
+    }
+
+    /// Non-retryable part failure: stop everything, keep completed parts.
+    private func failUpload(message: String) {
+        let fileName = job?.fileName ?? ""
+        haltUploading()
+        errorText = message
+        statusText = "上传中断，进度已保存，可继续上传"
+        if !fileName.isEmpty {
+            sendNotification(title: "R2上传失败", body: "\(fileName)：\(message)")
         }
     }
 
-    private func updateInFlight(part: Int, sent: Int64) {
-        guard let job else { return }
-        inFlight[part] = min(sent, job.sizeOfPart(part))
-        refreshSentBytes()
+    // MARK: - Complete (assertion-wrapped)
+
+    private func startComplete() {
+        guard let job, job.uploadID != nil, !completing else { return }
+        guard job.completed.count == job.totalParts else { return }
+        guard let config = currentConfigForJob() else {
+            failUpload(message: "读不到已保存的密钥，请在设置里重新填写后点继续完成合并")
+            return
+        }
+        completing = true
+        isUploading = true
+        statusText = "分片已全部传完，正在合并…"
+        let generation = currentGeneration
+        beginAssertion()
+        completeTask = Task { [weak self] in
+            await self?.executeComplete(config: config, generation: generation)
+        }
     }
+
+    private func executeComplete(config: R2Config, generation: Int) async {
+        defer {
+            completeTask = nil
+            endAssertion()
+        }
+        guard let job, let uploadID = job.uploadID else {
+            completing = false
+            isUploading = false
+            return
+        }
+        let client = R2Client(config: config)
+        do {
+            do {
+                try await client.completeMultipartUpload(
+                    key: job.key, uploadID: uploadID,
+                    parts: job.completed.map { ($0.number, $0.etag) })
+            } catch let err as R2Error where err.code == "NoSuchUpload" {
+                // A previous Complete may have succeeded while its response
+                // was lost; the object check below decides.
+                statusText = "合并会话已结束，核对文件…"
+            }
+            try await verify(client: client, job: job)
+            guard generation == currentGeneration, self.job != nil else {
+                completing = false
+                return
+            }
+            finishSuccess(job: job)
+        } catch {
+            completing = false
+            isUploading = false
+            // All parts are on the server; only the merge failed. Keep the
+            // job (missing parts = none) so 继续 retries just the merge.
+            if var current = self.job {
+                current.halted = true
+                self.job = current
+                saveJob()
+            }
+            let message = (error as? R2Error)?.message ?? error.localizedDescription
+            errorText = "分片已全部传完，但合并失败：\(message)"
+            statusText = "回到 App 点「继续上传」完成合并，不用重传"
+            sendNotification(title: "R2上传合并失败",
+                             body: "\(job.fileName)：分片已传完，打开 App 点继续完成合并")
+            refreshSentBytes()
+        }
+    }
+
+    private func beginAssertion() {
+        endAssertion()
+        assertionID = UIApplication.shared.beginBackgroundTask(
+            withName: "com.sry.r2uploader.complete") { [weak self] in
+            Task { @MainActor in self?.endAssertion() }
+        }
+    }
+
+    private func endAssertion() {
+        if assertionID != .invalid {
+            UIApplication.shared.endBackgroundTask(assertionID)
+            assertionID = .invalid
+        }
+    }
+
+    // MARK: - Notifications
+
+    private func requestNotificationPermission() {
+        UNUserNotificationCenter.current()
+            .requestAuthorization(options: [.alert, .sound]) { _, _ in }
+    }
+
+    private func sendNotification(title: String, body: String) {
+        let content = UNMutableNotificationContent()
+        content.title = title
+        content.body = body
+        content.sound = .default
+        let request = UNNotificationRequest(
+            identifier: "r2uploader-\(UUID().uuidString)",
+            content: content, trigger: nil)
+        UNUserNotificationCenter.current().add(request)
+    }
+
+    // MARK: - Progress
 
     private func refreshSentBytes() {
         guard let job else { return }
@@ -548,79 +1122,68 @@ final class UploadEngine: ObservableObject {
         }
     }
 
-    // MARK: - Part IO (off the main actor)
+    // MARK: - Part file IO (off the main actor)
 
-    nonisolated static func readPart(fileURL: URL, offset: Int64, length: Int64) throws -> Data {
-        let started = fileURL.startAccessingSecurityScopedResource()
-        defer { if started { fileURL.stopAccessingSecurityScopedResource() } }
-        guard let handle = try? FileHandle(forReadingFrom: fileURL) else {
-            throw R2Error(message: "读取文件失败：无法打开文件（可能已被移动或删除）")
-        }
-        defer { try? handle.close() }
-        try handle.seek(toOffset: UInt64(offset))
-        var data = Data()
-        data.reserveCapacity(Int(length))
-        while Int64(data.count) < length {
-            let chunk = handle.readData(ofLength: Int(min(Int64(4 * 1024 * 1024),
-                                                           length - Int64(data.count))))
-            if chunk.isEmpty { break }
-            data.append(chunk)
-        }
-        guard Int64(data.count) == length else {
-            throw R2Error(message: "读取文件失败：第 \(offset) 字节处只读到 \(data.count)/\(length) 字节，文件可能已变化")
-        }
-        return data
+    private static var partsDirectory: URL {
+        let base = FileManager.default.urls(for: .applicationSupportDirectory,
+                                            in: .userDomainMask).first!
+        let dir = base.appendingPathComponent("R2Uploader/parts", isDirectory: true)
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        return dir
     }
 
-    nonisolated static func uploadPartWithRetry(
-        client: R2Client, key: String, uploadID: String, number: Int, data: Data,
-        onProgress: @escaping @Sendable (Int64) -> Void) async throws -> String {
-        var lastError: R2Error?
-        for attempt in 1...5 {
-            if Task.isCancelled { throw R2Error(message: "已取消") }
-            do {
-                // Re-signed every attempt: a fresh date/signature each time.
-                var request = client.signedRequest(
-                    method: "PUT", key: key,
-                    query: [("partNumber", String(number)), ("uploadId", uploadID)],
-                    body: data)
-                request.timeoutInterval = 600
-                let delegate = PartProgressDelegate(onProgress: onProgress)
-                let (body, response) = try await URLSession.shared.data(for: request,
-                                                                         delegate: delegate)
-                guard let http = response as? HTTPURLResponse else {
-                    throw R2Error(message: "第 \(number) 片上传失败：无 HTTP 响应")
-                }
-                if http.statusCode == 200 {
-                    guard let etag = http.value(forHTTPHeaderField: "ETag"), !etag.isEmpty else {
-                        throw R2Error(message: "第 \(number) 片上传失败：响应没有 ETag")
-                    }
-                    onProgress(Int64(data.count))
-                    return etag
-                }
-                throw R2Client.errorFrom(status: http.statusCode, body: body,
-                                         context: "第 \(number) 片上传")
-            } catch let err as R2Error {
-                if Task.isCancelled { throw R2Error(message: "已取消") }
-                if !err.isRetryable || attempt == 5 { throw err }
-                lastError = err
-            } catch {
-                if Task.isCancelled || (error as? URLError)?.code == .cancelled {
-                    throw R2Error(message: "已取消")
-                }
-                let err = R2Error(message: "第 \(number) 片上传失败：\(error.localizedDescription)")
-                if attempt == 5 { throw err }
-                lastError = err
-            }
-            onProgress(0)
-            let backoff = UInt64(1 << (attempt - 1)) // 1, 2, 4, 8 seconds
-            do {
-                try await Task.sleep(nanoseconds: backoff * 1_000_000_000)
-            } catch {
-                throw R2Error(message: "已取消")
+    static func partFileURL(number: Int, generation: Int) -> URL {
+        partsDirectory.appendingPathComponent("part-\(generation)-\(number).bin")
+    }
+
+    static func deletePartFile(number: Int, generation: Int) {
+        try? FileManager.default.removeItem(
+            at: partFileURL(number: number, generation: generation))
+    }
+
+    static func deleteAllPartFiles() {
+        let dir = partsDirectory
+        if let names = try? FileManager.default.contentsOfDirectory(atPath: dir.path) {
+            for name in names {
+                try? FileManager.default.removeItem(at: dir.appendingPathComponent(name))
             }
         }
-        throw lastError ?? R2Error(message: "第 \(number) 片上传失败")
+    }
+
+    /// Stream-copy one part slice to its temp file in 4MB chunks, hashing
+    /// incrementally. Returns the hex SHA256 for SigV4. Never holds the
+    /// whole part in memory.
+    nonisolated static func preparePartFile(source: URL, offset: Int64,
+                                            length: Int64,
+                                            destination: URL) throws -> String {
+        let started = source.startAccessingSecurityScopedResource()
+        defer { if started { source.stopAccessingSecurityScopedResource() } }
+        guard let reader = try? FileHandle(forReadingFrom: source) else {
+            throw R2Error(message: "读取文件失败：无法打开文件（可能已被移动或删除）")
+        }
+        defer { try? reader.close() }
+        try reader.seek(toOffset: UInt64(offset))
+        try? FileManager.default.removeItem(at: destination)
+        guard FileManager.default.createFile(atPath: destination.path, contents: nil),
+              let writer = try? FileHandle(forWritingTo: destination) else {
+            throw R2Error(message: "创建分片临时文件失败，检查手机剩余空间")
+        }
+        defer { try? writer.close() }
+        var hasher = SHA256()
+        var remaining = length
+        while remaining > 0 {
+            let chunk = reader.readData(
+                ofLength: Int(min(Int64(4 * 1024 * 1024), remaining)))
+            if chunk.isEmpty { break }
+            hasher.update(data: chunk)
+            writer.write(chunk)
+            remaining -= Int64(chunk.count)
+        }
+        guard remaining == 0 else {
+            try? FileManager.default.removeItem(at: destination)
+            throw R2Error(message: "读取文件失败：第 \(offset) 字节处只读到 \(length - remaining)/\(length) 字节，文件可能已变化")
+        }
+        return hasher.finalize().map { String(format: "%02x", $0) }.joined()
     }
 
     // MARK: - Job persistence

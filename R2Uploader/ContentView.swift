@@ -12,7 +12,10 @@ final class ConfigStore: ObservableObject {
 
 struct ContentView: View {
     @StateObject private var store = ConfigStore()
-    @StateObject private var engine = UploadEngine()
+    // Shared singleton: the AppDelegate / background-session wake path must
+    // drive the same engine instance the UI observes.
+    @StateObject private var engine = UploadEngine.shared
+    @Environment(\.scenePhase) private var scenePhase
     @State private var showingSettings = false
     @State private var confirmingCancel = false
     @State private var copied = false
@@ -32,7 +35,7 @@ struct ContentView: View {
                     }
                 }
                 Section {
-                    Text("上传时请保持 App 在前台。锁屏或切到后台可能暂停上传，但进度已保存，回到 App 点「继续上传」即可断点续传，不会从头再来。")
+                    Text("支持后台上传：开始后锁屏或切到后台都会继续传，传完或失败会发通知。手动从后台划掉 App 会停止上传（系统行为），进度已保存，回来点「继续上传」断点续传，不会从头再来。")
                         .font(.footnote)
                         .foregroundStyle(.secondary)
                 }
@@ -49,6 +52,11 @@ struct ContentView: View {
             }
             .sheet(isPresented: $showingSettings) {
                 SettingsView(store: store)
+            }
+            .onChange(of: scenePhase) { _, phase in
+                if phase == .active {
+                    engine.appBecameActive()
+                }
             }
             .confirmationDialog(engine.overwritePrompt ?? "",
                                 isPresented: Binding(
