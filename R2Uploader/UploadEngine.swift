@@ -351,41 +351,43 @@ final class UploadEngine: ObservableObject {
                 return
             }
             let oldURL = selectedURL
-            setSelected(url: url, size: size)
-            job.bookmarkData = makeBookmark(url)
+            let adopted = Self.adoptSourceCopy(url)
+            setSelected(url: adopted, size: size, displayName: job.fileName)
+            job.bookmarkData = makeBookmark(adopted)
             self.job = job
             saveJob()
             needsReselect = false
             statusText = "已重新关联文件，可继续上传" + multiNote
-            if let oldURL, oldURL.path != url.path {
+            if let oldURL, oldURL.path != adopted.path {
                 Self.deleteSandboxCopy(oldURL)
             }
             return
         }
         let oldURL = selectedURL
-        setSelected(url: url, size: size)
+        let adopted = Self.adoptSourceCopy(url)
+        setSelected(url: adopted, size: size, displayName: url.lastPathComponent)
         statusText = "已选择文件" + multiNote
         sentBytes = 0
         speedBytesPerSec = 0
         etaSeconds = nil
-        if let oldURL, oldURL.path != url.path {
+        if let oldURL, oldURL.path != adopted.path {
             Self.deleteSandboxCopy(oldURL)
         }
     }
 
-    static func isSandboxCopy(_ url: URL) -> Bool {
+    nonisolated static func isSandboxCopy(_ url: URL) -> Bool {
         url.path.hasPrefix(NSHomeDirectory() + "/")
     }
 
-    static func deleteSandboxCopy(_ url: URL) {
+    nonisolated static func deleteSandboxCopy(_ url: URL) {
         guard isSandboxCopy(url) else { return }
         try? FileManager.default.removeItem(at: url)
     }
 
-    private func setSelected(url: URL, size: Int64) {
+    private func setSelected(url: URL, size: Int64, displayName: String? = nil) {
         stopAccessing()
         selectedURL = url
-        selectedName = url.lastPathComponent
+        selectedName = displayName ?? url.lastPathComponent
         selectedSize = size
         if url.startAccessingSecurityScopedResource() {
             accessingURL = url
@@ -414,14 +416,19 @@ final class UploadEngine: ObservableObject {
                                  relativeTo: nil,
                                  bookmarkDataIsStale: &stale),
               Self.fileSize(of: url) == job.fileSize else { return nil }
-        setSelected(url: url, size: job.fileSize)
+        // 1.4 migration: move an existing job's picker copy out of the
+        // Inbox into our own source directory and lower its data
+        // protection, so a locked device can still read it in the
+        // background. Job progress/uploadID/completed parts are untouched.
+        let adopted = Self.adoptSourceCopy(url)
+        setSelected(url: adopted, size: job.fileSize, displayName: job.fileName)
         needsReselect = false
-        if stale, var j = self.job {
-            j.bookmarkData = makeBookmark(url)
+        if stale || adopted.path != url.path, var j = self.job {
+            j.bookmarkData = makeBookmark(adopted)
             self.job = j
             saveJob()
         }
-        return url
+        return adopted
     }
 
     static func fileSize(of url: URL) -> Int64? {
@@ -828,7 +835,8 @@ final class UploadEngine: ObservableObject {
 
     /// Slice one part to a temp file (streaming, hashing as we go), then
     /// enqueue it as a background upload task, freshly signed.
-    private func prepareAndUpload(part number: Int, generation: Int) {
+    private func prepareAndUpload(part number: Int, generation: Int,
+                                  prepareAttempt: Int = 1) {
         guard let job, let uploadID = job.uploadID, let fileURL = selectedURL else {
             activeParts[number] = nil
             return
@@ -846,7 +854,8 @@ final class UploadEngine: ObservableObject {
             } catch {
                 let message = (error as? R2Error)?.message ?? error.localizedDescription
                 await self?.handlePrepareFailure(part: number, generation: generation,
-                                                 message: message)
+                                                 message: message,
+                                                 attempt: prepareAttempt)
             }
         }
     }
@@ -887,12 +896,39 @@ final class UploadEngine: ObservableObject {
         task.resume()
     }
 
-    private func handlePrepareFailure(part number: Int, generation: Int, message: String) {
+    private func handlePrepareFailure(part number: Int, generation: Int,
+                                      message: String, attempt: Int) {
         guard generation == currentGeneration, activeParts[number] == generation else {
             Self.deletePartFile(number: number, generation: generation)
             return
         }
-        failUpload(message: "第 \(number) 片准备失败：\(message)")
+        Self.deletePartFile(number: number, generation: generation)
+        // A single prepare failure (e.g. the source copy was briefly
+        // unreadable while the device was locked) must not halt the whole
+        // upload: re-resolve the bookmark, verify the source, back off and
+        // retry up to 3 attempts before giving up.
+        if attempt < 3, job?.halted != true, stopIntent == .none {
+            statusText = "第 \(number) 片准备失败，正在重试（\(attempt)/3）…"
+            let delay = UInt64(attempt * 2) // 2s, 4s
+            Task { [weak self] in
+                try? await Task.sleep(nanoseconds: delay * 1_000_000_000)
+                guard let self, generation == self.currentGeneration,
+                      self.job?.halted != true, self.stopIntent == .none,
+                      self.activeParts[number] == generation else { return }
+                if self.selectedURL == nil
+                    || Self.fileSize(of: self.selectedURL!) != self.job?.fileSize {
+                    self.resolveBookmark()
+                }
+                guard self.selectedURL != nil, !self.needsReselect else {
+                    self.failUpload(message: "第 \(number) 片准备失败：\(message)")
+                    return
+                }
+                self.prepareAndUpload(part: number, generation: generation,
+                                      prepareAttempt: attempt + 1)
+            }
+            return
+        }
+        failUpload(message: "第 \(number) 片准备失败（已重试 \(attempt) 次）：\(message)")
     }
 
     private func handlePartProgress(part number: Int, generation: Int, sent: Int64) {
@@ -1124,16 +1160,80 @@ final class UploadEngine: ObservableObject {
 
     // MARK: - Part file IO (off the main actor)
 
-    private static var partsDirectory: URL {
+    // MARK: - Data protection (locked-device background access)
+    //
+    // The picker hands us its copy in a system Inbox location whose data
+    // protection can make it unreadable once the device locks: parts 1-35
+    // uploaded fine, then preparing part 36 in a background wake failed to
+    // open the source and halted the upload. Everything the background
+    // path touches (source copy, part temp files, job.json and their
+    // directories) therefore lives under Application Support/R2Uploader
+    // with .completeUntilFirstUserAuthentication — readable after the
+    // first unlock following a reboot, including while locked. Never
+    // .none. Keychain credentials are already AfterFirstUnlock.
+
+    nonisolated static var r2Directory: URL {
         let base = FileManager.default.urls(for: .applicationSupportDirectory,
                                             in: .userDomainMask).first!
-        let dir = base.appendingPathComponent("R2Uploader/parts", isDirectory: true)
-        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        return base.appendingPathComponent("R2Uploader", isDirectory: true)
+    }
+
+    nonisolated static var sourceDirectory: URL {
+        r2Directory.appendingPathComponent("source", isDirectory: true)
+    }
+
+    nonisolated static var partsDirectory: URL {
+        r2Directory.appendingPathComponent("parts", isDirectory: true)
+    }
+
+    nonisolated static func applyBackgroundProtection(_ url: URL) {
+        try? FileManager.default.setAttributes(
+            [.protectionKey: FileProtectionType.completeUntilFirstUserAuthentication],
+            ofItemAtPath: url.path)
+    }
+
+    @discardableResult
+    nonisolated static func ensureProtectedDirectory(_ dir: URL) -> URL {
+        try? FileManager.default.createDirectory(
+            at: dir, withIntermediateDirectories: true,
+            attributes: [.protectionKey:
+                            FileProtectionType.completeUntilFirstUserAuthentication])
+        applyBackgroundProtection(r2Directory)
+        applyBackgroundProtection(dir)
         return dir
     }
 
+    /// Move a sandbox picker copy into source/ (same-volume rename, no
+    /// second copy of a 16GB file) and lower its protection. On any
+    /// failure the copy stays where it is, with protection lowered in
+    /// place. Only copies inside our own sandbox are ever moved; the
+    /// user's original file is never touched.
+    nonisolated static func adoptSourceCopy(_ url: URL) -> URL {
+        guard isSandboxCopy(url) else { return url }
+        let dir = ensureProtectedDirectory(sourceDirectory)
+        if url.deletingLastPathComponent().path == dir.path {
+            applyBackgroundProtection(url)
+            return url
+        }
+        let destination = dir.appendingPathComponent(url.lastPathComponent)
+        // A stale copy from a previous selection/job may sit at the
+        // destination; the freshly validated copy replaces it.
+        if destination.path != url.path {
+            try? FileManager.default.removeItem(at: destination)
+        }
+        do {
+            try FileManager.default.moveItem(at: url, to: destination)
+            applyBackgroundProtection(destination)
+            return destination
+        } catch {
+            applyBackgroundProtection(url)
+            return url
+        }
+    }
+
     static func partFileURL(number: Int, generation: Int) -> URL {
-        partsDirectory.appendingPathComponent("part-\(generation)-\(number).bin")
+        ensureProtectedDirectory(partsDirectory)
+            .appendingPathComponent("part-\(generation)-\(number).bin")
     }
 
     static func deletePartFile(number: Int, generation: Int) {
@@ -1142,7 +1242,7 @@ final class UploadEngine: ObservableObject {
     }
 
     static func deleteAllPartFiles() {
-        let dir = partsDirectory
+        let dir = ensureProtectedDirectory(partsDirectory)
         if let names = try? FileManager.default.contentsOfDirectory(atPath: dir.path) {
             for name in names {
                 try? FileManager.default.removeItem(at: dir.appendingPathComponent(name))
@@ -1158,25 +1258,68 @@ final class UploadEngine: ObservableObject {
                                             destination: URL) throws -> String {
         let started = source.startAccessingSecurityScopedResource()
         defer { if started { source.stopAccessingSecurityScopedResource() } }
-        guard let reader = try? FileHandle(forReadingFrom: source) else {
-            throw R2Error(message: "读取文件失败：无法打开文件（可能已被移动或删除）")
+        let reader: FileHandle
+        do {
+            reader = try FileHandle(forReadingFrom: source)
+        } catch {
+            let nsError = error as NSError
+            let exists = FileManager.default.fileExists(atPath: source.path)
+            throw R2Error(message: "读取文件失败：无法打开 \(source.lastPathComponent)"
+                          + "（\(exists ? "文件存在，可能是锁屏数据保护/权限" : "文件不存在")"
+                          + "，\(nsError.domain) \(nsError.code)）")
         }
         defer { try? reader.close() }
-        try reader.seek(toOffset: UInt64(offset))
+        do {
+            try reader.seek(toOffset: UInt64(offset))
+        } catch {
+            let nsError = error as NSError
+            throw R2Error(message: "读取文件失败：定位 \(source.lastPathComponent) "
+                          + "第 \(offset) 字节失败（\(nsError.domain) \(nsError.code)）")
+        }
+        ensureProtectedDirectory(destination.deletingLastPathComponent())
         try? FileManager.default.removeItem(at: destination)
-        guard FileManager.default.createFile(atPath: destination.path, contents: nil),
-              let writer = try? FileHandle(forWritingTo: destination) else {
-            throw R2Error(message: "创建分片临时文件失败，检查手机剩余空间")
+        let writer: FileHandle
+        do {
+            guard FileManager.default.createFile(
+                atPath: destination.path, contents: nil,
+                attributes: [.protectionKey:
+                                FileProtectionType.completeUntilFirstUserAuthentication])
+            else {
+                throw R2Error(message: "创建分片临时文件失败，检查手机剩余空间")
+            }
+            applyBackgroundProtection(destination)
+            writer = try FileHandle(forWritingTo: destination)
+        } catch let err as R2Error {
+            throw err
+        } catch {
+            let nsError = error as NSError
+            throw R2Error(message: "创建分片临时文件失败（\(nsError.domain) "
+                          + "\(nsError.code)），检查手机剩余空间")
         }
         defer { try? writer.close() }
         var hasher = SHA256()
         var remaining = length
         while remaining > 0 {
-            let chunk = reader.readData(
-                ofLength: Int(min(Int64(4 * 1024 * 1024), remaining)))
+            let chunk: Data
+            do {
+                chunk = try reader.read(
+                    upToCount: Int(min(Int64(4 * 1024 * 1024), remaining))) ?? Data()
+            } catch {
+                let nsError = error as NSError
+                try? FileManager.default.removeItem(at: destination)
+                throw R2Error(message: "读取文件失败：读 \(source.lastPathComponent) "
+                              + "失败（\(nsError.domain) \(nsError.code)）")
+            }
             if chunk.isEmpty { break }
             hasher.update(data: chunk)
-            writer.write(chunk)
+            do {
+                try writer.write(contentsOf: chunk)
+            } catch {
+                let nsError = error as NSError
+                try? FileManager.default.removeItem(at: destination)
+                throw R2Error(message: "写分片临时文件失败（\(nsError.domain) "
+                              + "\(nsError.code)），检查手机剩余空间")
+            }
             remaining -= Int64(chunk.count)
         }
         guard remaining == 0 else {
@@ -1189,22 +1332,24 @@ final class UploadEngine: ObservableObject {
     // MARK: - Job persistence
 
     private static var jobFileURL: URL {
-        let base = FileManager.default.urls(for: .applicationSupportDirectory,
-                                            in: .userDomainMask).first!
-        let dir = base.appendingPathComponent("R2Uploader", isDirectory: true)
-        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-        return dir.appendingPathComponent("job.json")
+        ensureProtectedDirectory(r2Directory)
+            .appendingPathComponent("job.json")
     }
 
     private func saveJob() {
         guard let job else { return }
         if let data = try? JSONEncoder().encode(job) {
+            // .atomic writes via a temp file in the same (protected)
+            // directory; set the class explicitly on the result too, so
+            // background wakes can read/write it while locked.
             try? data.write(to: Self.jobFileURL, options: .atomic)
+            Self.applyBackgroundProtection(Self.jobFileURL)
         }
     }
 
     private static func loadJob() -> UploadJob? {
         guard let data = try? Data(contentsOf: jobFileURL) else { return nil }
+        applyBackgroundProtection(jobFileURL)
         return try? JSONDecoder().decode(UploadJob.self, from: data)
     }
 

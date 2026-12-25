@@ -12,3 +12,5 @@
 后台上传：分片走 background URLSession（每片先流式切片到临时文件并增量算 SHA256，再 uploadTask(fromFile:) 入队），锁屏/切后台继续传，系统会唤醒 App 续排下一片并完成合并，传完/失败发本地通知。手动从后台划掉 App 会被系统取消任务，进度保留，回来点继续断点续传。
 
 构建：GitHub Actions（macos-latest + XcodeGen）产出未签名 IPA，自行签名侧载。iOS 17+，bundle id com.sry.r2uploader。
+
+1.4：源文件副本搬到 Application Support/R2Uploader/source 并设 completeUntilFirstUserAuthentication（分片临时文件、job.json 同），修复锁屏后台续排分片时打不开源文件中断；prepare 失败自动重试 3 次。
