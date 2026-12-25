@@ -13,7 +13,18 @@ final class ConfigStore: ObservableObject {
 struct ContentView: View {
     @StateObject private var store = ConfigStore()
     @StateObject private var engine = UploadEngine()
-    @State private var showingSettings = false
+    @State private var activeSheet: ActiveSheet?
+
+    enum ActiveSheet: Identifiable {
+        case settings
+        case picker
+        var id: Int {
+            switch self {
+            case .settings: return 0
+            case .picker: return 1
+            }
+        }
+    }
     @State private var confirmingCancel = false
     @State private var copied = false
 
@@ -41,14 +52,25 @@ struct ContentView: View {
             .toolbar {
                 ToolbarItem(placement: .topBarTrailing) {
                     Button {
-                        showingSettings = true
+                        activeSheet = .settings
                     } label: {
                         Label("设置", systemImage: "gearshape")
                     }
                 }
             }
-            .sheet(isPresented: $showingSettings) {
-                SettingsView(store: store)
+            .sheet(item: $activeSheet) { sheet in
+                switch sheet {
+                case .settings:
+                    SettingsView(store: store)
+                case .picker:
+                    DocumentPicker(
+                        isPresented: Binding(
+                            get: { activeSheet == .picker },
+                            set: { if !$0 { activeSheet = nil } })
+                    ) { url in
+                        engine.selectFile(url)
+                    }
+                }
             }
             .confirmationDialog(engine.overwritePrompt ?? "",
                                 isPresented: Binding(
@@ -80,7 +102,7 @@ struct ContentView: View {
             } else {
                 Text("还没配置。先去设置填 Account ID、桶名和 R2 API 令牌的 Access Key / Secret。")
                     .foregroundStyle(.secondary)
-                Button("去设置") { showingSettings = true }
+                Button("去设置") { activeSheet = .settings }
             }
         }
     }
@@ -111,9 +133,7 @@ struct ContentView: View {
                     .foregroundStyle(.secondary)
             }
             Button(engine.job == nil ? "选择文件" : "重新选择同一文件") {
-                DocumentPickerPresenter.present { url in
-                    engine.selectFile(url)
-                }
+                activeSheet = .picker
             }
             .disabled(engine.isUploading)
         }
@@ -149,7 +169,7 @@ struct ContentView: View {
             } else if engine.job != nil {
                 Button(engine.needsReselect ? "重新选择文件后继续" : "继续上传") {
                     if engine.needsReselect {
-                        DocumentPickerPresenter.present { url in engine.selectFile(url) }
+                        activeSheet = .picker
                     } else {
                         engine.start(config: store.config)
                     }
