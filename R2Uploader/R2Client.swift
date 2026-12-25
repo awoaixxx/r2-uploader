@@ -52,11 +52,19 @@ struct R2Client {
     }
 
     static func canonicalQuery(_ query: [(String, String?)]) -> String {
-        query
-            .map { (percentEncode($0.0), percentEncode($0.1 ?? "")) }
-            .sorted { $0.0 == $1.0 ? $0.1 < $1.1 : $0.0 < $1.0 }
-            .map { "\($0.0)=\($0.1)" }
-            .joined(separator: "&")
+        var pairs: [(String, String)] = []
+        for item in query {
+            pairs.append((percentEncode(item.0), percentEncode(item.1 ?? "")))
+        }
+        pairs.sort { (a: (String, String), b: (String, String)) -> Bool in
+            if a.0 != b.0 { return a.0 < b.0 }
+            return a.1 < b.1
+        }
+        var parts: [String] = []
+        for pair in pairs {
+            parts.append(pair.0 + "=" + pair.1)
+        }
+        return parts.joined(separator: "&")
     }
 
     static func sha256Hex(_ data: Data) -> String {
