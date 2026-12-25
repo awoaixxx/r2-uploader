@@ -121,8 +121,16 @@ final class BackgroundSessionDelegate: NSObject, URLSessionDataDelegate,
 @MainActor
 final class UploadEngine: ObservableObject {
     static let shared = UploadEngine()
-    static let backgroundSessionID = "com.sry.r2uploader.background"
-    private static let maxConcurrentParts = 4
+    // 1.5 raised concurrency 4 -> 8. A background session reconnected by
+    // identifier keeps its original configuration, so the old session
+    // would keep capping connections per host at 4: new parts go on a v2
+    // session created with 8, while the legacy session is still created
+    // (same delegate) purely to drain/claim any pre-1.5 tasks. Claimed
+    // legacy tasks occupy their part slots, so no completed or in-flight
+    // part is ever re-enqueued; resume still aligns via ListParts.
+    static let backgroundSessionID = "com.sry.r2uploader.background.v2"
+    static let legacyBackgroundSessionID = "com.sry.r2uploader.background"
+    private static let maxConcurrentParts = 8
     private static let maxPartAttempts = 5
 
     @Published var job: UploadJob?
@@ -154,6 +162,7 @@ final class UploadEngine: ObservableObject {
 
     // Background session state.
     private var bgSession: URLSession?
+    private var legacyBgSession: URLSession?
     private var bgDelegate: BackgroundSessionDelegate?
     /// part number -> generation that owns the slot (preparing, in flight,
     /// or waiting out a retry backoff).
@@ -195,14 +204,17 @@ final class UploadEngine: ObservableObject {
 
     func ensureBackgroundSession() {
         guard bgSession == nil else { return }
-        let config = URLSessionConfiguration.background(
-            withIdentifier: Self.backgroundSessionID)
-        config.sessionSendsLaunchEvents = true
-        config.isDiscretionary = false
-        config.waitsForConnectivity = true
-        config.timeoutIntervalForRequest = 3600
-        config.timeoutIntervalForResource = 7 * 24 * 3600
-        config.httpMaximumConnectionsPerHost = Self.maxConcurrentParts
+        func makeConfig(_ identifier: String) -> URLSessionConfiguration {
+            let config = URLSessionConfiguration.background(
+                withIdentifier: identifier)
+            config.sessionSendsLaunchEvents = true
+            config.isDiscretionary = false
+            config.waitsForConnectivity = true
+            config.timeoutIntervalForRequest = 3600
+            config.timeoutIntervalForResource = 7 * 24 * 3600
+            config.httpMaximumConnectionsPerHost = Self.maxConcurrentParts
+            return config
+        }
         let delegate = BackgroundSessionDelegate()
         delegate.onProgress = { [weak self] part, generation, sent in
             Task { @MainActor in
@@ -223,8 +235,14 @@ final class UploadEngine: ObservableObject {
         queue.maxConcurrentOperationCount = 1
         queue.name = "com.sry.r2uploader.background-delegate"
         bgDelegate = delegate
-        bgSession = URLSession(configuration: config, delegate: delegate,
-                               delegateQueue: queue)
+        bgSession = URLSession(
+            configuration: makeConfig(Self.backgroundSessionID),
+            delegate: delegate, delegateQueue: queue)
+        // Drain-only: receives completions for tasks enqueued by <=1.4.
+        // No new task is ever enqueued on the legacy session.
+        legacyBgSession = URLSession(
+            configuration: makeConfig(Self.legacyBackgroundSessionID),
+            delegate: delegate, delegateQueue: queue)
     }
 
     /// Called by the AppDelegate when the system relaunches us for
@@ -254,9 +272,22 @@ final class UploadEngine: ObservableObject {
 
     private func claimTasks(reason: ClaimReason) {
         guard let session = bgSession else { return }
+        let legacy = legacyBgSession
+        // Claim from both the v2 session and the legacy (<=1.4) session
+        // before filling slots, so a part still in flight on the legacy
+        // session holds its slot and is never duplicated on v2.
         session.getAllTasks { [weak self] tasks in
-            Task { @MainActor in
-                self?.applyClaimedTasks(tasks, reason: reason)
+            guard let legacy else {
+                Task { @MainActor in
+                    self?.applyClaimedTasks(tasks, reason: reason)
+                }
+                return
+            }
+            legacy.getAllTasks { legacyTasks in
+                Task { @MainActor in
+                    self?.applyClaimedTasks(tasks + legacyTasks,
+                                            reason: reason)
+                }
             }
         }
     }
@@ -297,7 +328,7 @@ final class UploadEngine: ObservableObject {
         if !activeParts.isEmpty, job != nil {
             isUploading = true
             if statusText.isEmpty || statusText.hasPrefix("有未完成的上传") {
-                statusText = "后台上传中（共 \(totalParts) 片，并发 4），锁屏/切后台会继续"
+                statusText = "后台上传中（共 \(totalParts) 片，并发 \(Self.maxConcurrentParts)），锁屏/切后台会继续"
             }
             speedSamples = [(Date(), sentBytes)]
             refreshSentBytes()
@@ -535,9 +566,15 @@ final class UploadEngine: ObservableObject {
 
     private func beginNew(config: R2Config, key: String) {
         guard let url = selectedURL, let name = selectedName else { return }
-        // At least 16MiB per part, at most 9000 parts (20GiB -> 1280 parts).
+        // New jobs only (an existing job keeps its persisted partSize):
+        // bigger parts for big files cut per-part overhead. >=4GiB ->
+        // 64MiB/part (20GiB -> ~320 parts), >=1GiB -> 32MiB/part, else
+        // at least 16MiB; always at most 9000 parts.
         let mib: Int64 = 1024 * 1024
-        var partSize = max(16 * mib, (selectedSize + 8999) / 9000)
+        let gib: Int64 = 1024 * mib
+        let floor: Int64 = selectedSize >= 4 * gib ? 64 * mib
+            : selectedSize >= gib ? 32 * mib : 16 * mib
+        var partSize = max(floor, (selectedSize + 8999) / 9000)
         partSize = ((partSize + mib - 1) / mib) * mib
         job = UploadJob(key: key, fileName: name, fileSize: selectedSize,
                         partSize: partSize, uploadID: nil, completed: [],
@@ -710,7 +747,7 @@ final class UploadEngine: ObservableObject {
             let missing = missingParts()
             statusText = missing.isEmpty
                 ? "分片已全部传完，正在合并…"
-                : "后台上传中（共 \(job.totalParts) 片，并发 4），锁屏/切后台会继续"
+                : "后台上传中（共 \(job.totalParts) 片，并发 \(Self.maxConcurrentParts)），锁屏/切后台会继续"
             fillSlots()
         } catch {
             guard generation == currentGeneration else { return }
