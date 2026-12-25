@@ -188,7 +188,7 @@ struct SettingsView: View {
     @State private var testOK = false
 
     init(store: ConfigStore) {
-        self.store = store
+        _store = ObservedObject(wrappedValue: store)
         _draft = State(initialValue: store.config)
     }
 

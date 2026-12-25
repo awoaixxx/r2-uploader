@@ -449,24 +449,25 @@ final class UploadEngine: ObservableObject {
             Task { @MainActor in self?.updateInFlight(part: number, sent: sent) }
         }
         try await withThrowingTaskGroup(of: (Int, String).self) { group in
-            var iterator = missing.makeIterator()
+            var index = 0
             var running = 0
-            func addNext() {
-                guard let number = iterator.next() else { return }
-                running += 1
-                let offset = Int64(number - 1) * job.partSize
-                let length = job.sizeOfPart(number)
-                group.addTask {
-                    let data = try Self.readPart(fileURL: fileURL, offset: offset, length: length)
-                    let etag = try await Self.uploadPartWithRetry(
-                        client: client, key: job.key, uploadID: uploadID,
-                        number: number, data: data,
-                        onProgress: { sent in progressHandler(number, sent) })
-                    return (number, etag)
+            while index < missing.count || running > 0 {
+                while running < 4, index < missing.count, stopIntent == .none {
+                    let number = missing[index]
+                    index += 1
+                    running += 1
+                    let offset = Int64(number - 1) * job.partSize
+                    let length = job.sizeOfPart(number)
+                    group.addTask {
+                        let data = try Self.readPart(fileURL: fileURL, offset: offset, length: length)
+                        let etag = try await Self.uploadPartWithRetry(
+                            client: client, key: job.key, uploadID: uploadID,
+                            number: number, data: data,
+                            onProgress: { sent in progressHandler(number, sent) })
+                        return (number, etag)
+                    }
                 }
-            }
-            for _ in 0..<min(4, missing.count) { addNext() }
-            while running > 0 {
+                if running == 0 { break }
                 let (number, etag) = try await group.next()!
                 running -= 1
                 inFlight[number] = nil
@@ -478,7 +479,6 @@ final class UploadEngine: ObservableObject {
                     saveJob()
                 }
                 refreshSentBytes()
-                if stopIntent == .none { addNext() }
             }
         }
         if stopIntent != .none {

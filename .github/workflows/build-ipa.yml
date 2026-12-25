@@ -23,6 +23,7 @@ jobs:
 
       - name: Build (unsigned)
         run: |
+          set -o pipefail
           xcodebuild \
             -project R2Uploader.xcodeproj \
             -scheme R2Uploader \
@@ -32,7 +33,7 @@ jobs:
             CODE_SIGNING_ALLOWED=NO \
             CODE_SIGNING_REQUIRED=NO \
             CODE_SIGN_IDENTITY="" \
-            build
+            build 2>&1 | tee /tmp/build.log
 
       - name: Package unsigned IPA
         run: |
@@ -63,3 +64,16 @@ jobs:
           git add R2Uploader-unsigned.ipa ipa.sha256 ipa_parts.count ipa_part_*
           git commit -m "Build R2Uploader-unsigned.ipa"
           git push origin builds --force
+
+      - name: Publish build log on failure
+        if: failure()
+        run: |
+          tail -c 200000 /tmp/build.log > /tmp/build-tail.log || true
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git checkout -B buildlog
+          git rm -rf . >/dev/null 2>&1 || true
+          cp /tmp/build-tail.log build.log
+          git add build.log
+          git commit -m "Build log (failure)"
+          git push origin buildlog --force

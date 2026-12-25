@@ -64,8 +64,8 @@ struct R2Client {
     }
 
     private static func hmac(_ key: Data, _ message: String) -> Data {
-        Data(HMAC<SHA256>.authenticationCode(for: Data(message.utf8),
-                                             using: SymmetricKey(data: key)))
+        Data(Array(HMAC<SHA256>.authenticationCode(for: Data(message.utf8),
+                                                  using: SymmetricKey(data: key))))
     }
 
     func signedRequest(method: String, key: String?,
