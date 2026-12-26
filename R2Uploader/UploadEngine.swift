@@ -455,8 +455,15 @@ final class UploadEngine: ObservableObject {
         }
     }
 
+    nonisolated static func normalizedPath(_ url: URL) -> String {
+        url.resolvingSymlinksInPath().standardizedFileURL.path
+    }
+
     nonisolated static func isSandboxCopy(_ url: URL) -> Bool {
-        url.path.hasPrefix(NSHomeDirectory() + "/")
+        let filePath = normalizedPath(url)
+        let homePath = normalizedPath(URL(fileURLWithPath: NSHomeDirectory(), isDirectory: true))
+        let prefix = homePath.hasSuffix("/") ? homePath : homePath + "/"
+        return filePath.hasPrefix(prefix)
     }
 
     nonisolated static func deleteSandboxCopy(_ url: URL) {
@@ -491,7 +498,20 @@ final class UploadEngine: ObservableObject {
 
     @discardableResult
     private func resolveBookmark() -> URL? {
-        guard let job, let data = job.bookmarkData else { return nil }
+        guard let job else { return nil }
+
+        // 1. Primary path: check our protected Application Support/R2Uploader/source/ directory
+        // directly. This avoids stale bookmarks and /var vs /private/var mismatches.
+        let directURL = Self.sourceDirectory.appendingPathComponent(job.fileName)
+        if Self.fileSize(of: directURL) == job.fileSize {
+            Self.applyBackgroundProtection(directURL)
+            setSelected(url: directURL, size: job.fileSize, displayName: job.fileName)
+            needsReselect = false
+            return directURL
+        }
+
+        // 2. Fallback: resolve persisted bookmark (e.g. migrating an older job still in Inbox).
+        guard let data = job.bookmarkData else { return nil }
         var stale = false
         guard let url = try? URL(
             resolvingBookmarkData: data,
@@ -503,7 +523,7 @@ final class UploadEngine: ObservableObject {
         let adopted = Self.adoptSourceCopy(url)
         setSelected(url: adopted, size: job.fileSize, displayName: job.fileName)
         needsReselect = false
-        if stale || adopted.path != url.path, var updated = self.job {
+        if stale || Self.normalizedPath(adopted) != Self.normalizedPath(url), var updated = self.job {
             updated.bookmarkData = makeBookmark(adopted)
             self.job = updated
             saveJob()
@@ -1332,18 +1352,25 @@ final class UploadEngine: ObservableObject {
         )
         applyBackgroundProtection(r2Directory)
         applyBackgroundProtection(dir)
+        // Exclude large temporary source/part copies from iCloud backup.
+        var root = r2Directory
+        var values = URLResourceValues()
+        values.isExcludedFromBackup = true
+        try? root.setResourceValues(values)
         return dir
     }
 
     nonisolated static func adoptSourceCopy(_ url: URL) -> URL {
         guard isSandboxCopy(url) else { return url }
         let dir = ensureProtectedDirectory(sourceDirectory)
-        if url.deletingLastPathComponent().path == dir.path {
+        let normSourceParent = normalizedPath(url.deletingLastPathComponent())
+        let normDir = normalizedPath(dir)
+        if normSourceParent == normDir {
             applyBackgroundProtection(url)
             return url
         }
         let destination = dir.appendingPathComponent(url.lastPathComponent)
-        if destination.path != url.path {
+        if normalizedPath(destination) != normalizedPath(url) {
             try? FileManager.default.removeItem(at: destination)
         }
         do {
@@ -1351,6 +1378,7 @@ final class UploadEngine: ObservableObject {
             applyBackgroundProtection(destination)
             return destination
         } catch {
+            // Fallback: copy? No, a 16GB copy would double disk usage; lower protection in place.
             applyBackgroundProtection(url)
             return url
         }
@@ -1391,8 +1419,9 @@ final class UploadEngine: ObservableObject {
         } catch {
             let nsError = error as NSError
             let exists = FileManager.default.fileExists(atPath: source.path)
+            let parent = source.deletingLastPathComponent().lastPathComponent
             throw R2Error(
-                message: "读取文件失败：无法打开 \(source.lastPathComponent)"
+                message: "读取文件失败：无法打开 \(parent)/\(source.lastPathComponent)"
                     + "（\(exists ? "文件存在，可能是数据保护或权限问题" : "文件不存在")，"
                     + "\(nsError.domain) \(nsError.code)）"
             )
