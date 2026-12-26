@@ -10,14 +10,20 @@ final class AppDelegate: NSObject, UIApplicationDelegate {
     func application(_ application: UIApplication,
                      didFinishLaunchingWithOptions launchOptions: [UIApplication.LaunchOptionsKey: Any]? = nil) -> Bool {
         UploadEngine.shared.ensureBackgroundSession()
+        DownloadEngine.shared.ensureBackgroundSession()
         return true
     }
 
     func application(_ application: UIApplication,
                      handleEventsForBackgroundURLSession identifier: String,
                      completionHandler: @escaping () -> Void) {
-        UploadEngine.shared.noteBackgroundWake(identifier: identifier,
-                                               completionHandler: completionHandler)
+        if identifier == DownloadEngine.backgroundSessionID {
+            DownloadEngine.shared.noteBackgroundWake(identifier: identifier,
+                                                     completionHandler: completionHandler)
+        } else {
+            UploadEngine.shared.noteBackgroundWake(identifier: identifier,
+                                                   completionHandler: completionHandler)
+        }
     }
 }
 

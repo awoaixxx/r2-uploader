@@ -422,4 +422,105 @@ struct R2Client {
             context: "上传"
         )
     }
+
+    /// Signed GET request for downloading an object via URLSessionDownloadTask.
+    func signedGetObjectRequest(key: String, timeoutInterval: TimeInterval = 300) -> URLRequest {
+        signedRequest(
+            method: "GET",
+            key: key,
+            query: [],
+            body: nil,
+            payloadHash: Self.sha256Hex(Data()),
+            timeoutInterval: timeoutInterval
+        )
+    }
+
+    /// List objects in the bucket using S3 ListObjectsV2 (handles pagination).
+    func listObjectsV2(prefix: String? = nil, maxKeys: Int = 1000) async throws -> [R2Object] {
+        var objects: [R2Object] = []
+        var continuationToken: String?
+        let normalizedPrefix = prefix?.trimmingCharacters(in: CharacterSet(charactersIn: "/ "))
+        let effectivePrefix: String? = {
+            guard let p = normalizedPrefix, !p.isEmpty else { return nil }
+            return p.hasSuffix("/") ? p : p + "/"
+        }()
+
+        while true {
+            var query: [(String, String?)] = [
+                ("list-type", "2"),
+                ("max-keys", String(maxKeys)),
+            ]
+            if let effectivePrefix {
+                query.append(("prefix", effectivePrefix))
+            }
+            if let continuationToken {
+                query.append(("continuation-token", continuationToken))
+            }
+
+            let (data, _) = try await perform(
+                method: "GET",
+                key: nil,
+                query: query,
+                context: "读取桶内文件列表"
+            )
+            let xml = String(data: data, encoding: .utf8) ?? ""
+            for block in xml.components(separatedBy: "<Contents>").dropFirst() {
+                guard let key = Self.xmlValue("Key", in: block), !key.isEmpty else { continue }
+                let size = Int64(Self.xmlValue("Size", in: block) ?? "0") ?? 0
+                let lastModifiedStr = Self.xmlValue("LastModified", in: block)
+                let lastModified = lastModifiedStr.flatMap { Self.parseISO8601($0) }
+                let etag = Self.xmlValue("ETag", in: block)
+                objects.append(R2Object(
+                    key: key,
+                    size: size,
+                    lastModified: lastModified,
+                    etag: etag
+                ))
+            }
+
+            if Self.xmlValue("IsTruncated", in: xml) == "true",
+               let next = Self.xmlValue("NextContinuationToken", in: xml),
+               !next.isEmpty, next != continuationToken {
+                continuationToken = next
+            } else {
+                break
+            }
+        }
+
+        return objects.sorted { a, b in
+            if let da = a.lastModified, let db = b.lastModified, da != db {
+                return da > db
+            }
+            return a.key < b.key
+        }
+    }
+
+    private static let isoFormatterWithFractional: ISO8601DateFormatter = {
+        let f = ISO8601DateFormatter()
+        f.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        return f
+    }()
+
+    private static let isoFormatterBasic: ISO8601DateFormatter = {
+        let f = ISO8601DateFormatter()
+        f.formatOptions = [.withInternetDateTime]
+        return f
+    }()
+
+    private static func parseISO8601(_ string: String) -> Date? {
+        isoFormatterWithFractional.date(from: string) ?? isoFormatterBasic.date(from: string)
+    }
 }
+
+struct R2Object: Identifiable, Equatable {
+    var key: String
+    var size: Int64
+    var lastModified: Date?
+    var etag: String?
+
+    var id: String { key }
+    var fileName: String {
+        (key as NSString).lastPathComponent
+    }
+}
+

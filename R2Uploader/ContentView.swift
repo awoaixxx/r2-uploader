@@ -15,8 +15,10 @@ struct ContentView: View {
     // Shared singleton: the AppDelegate / background-session wake path must
     // drive the same engine instance the UI observes.
     @StateObject private var engine = UploadEngine.shared
+    @StateObject private var downloader = DownloadEngine.shared
     @Environment(\.scenePhase) private var scenePhase
     @State private var showingSettings = false
+    @State private var showingBrowser = false
     @State private var confirmingCancel = false
     @State private var copied = false
 
@@ -37,8 +39,9 @@ struct ContentView: View {
                             .textSelection(.enabled)
                     }
                 }
+                downloadSection
                 Section {
-                    Text("支持后台上传：开始后锁屏或切到后台都会继续传，传完或失败会发通知。手动从后台划掉 App 会停止上传（系统行为），进度已保存，回来点「继续上传」断点续传，不会从头再来。")
+                    Text("支持后台上传与下载：开始后锁屏或切到后台都会继续传输，完成或失败会发通知。手动从后台划掉 App 会停止传输，进度已保存，回来可继续。")
                         .font(.footnote)
                         .foregroundStyle(.secondary)
                 }
@@ -55,6 +58,9 @@ struct ContentView: View {
             }
             .sheet(isPresented: $showingSettings) {
                 SettingsView(store: store)
+            }
+            .sheet(isPresented: $showingBrowser) {
+                BucketBrowserView(config: store.config, downloader: downloader)
             }
             .onChange(of: scenePhase) { _, phase in
                 if phase == .active {
@@ -195,6 +201,243 @@ struct ContentView: View {
                     UIPasteboard.general.string = key
                     copied = true
                 }
+                Button("下载此文件") {
+                    downloader.startDownload(key: key, config: store.config)
+                }
+                .disabled(!store.config.isComplete || downloader.isDownloading)
+            }
+        }
+    }
+
+    private var downloadSection: some View {
+        Section("下载（桶内文件）") {
+            Button {
+                showingBrowser = true
+            } label: {
+                Label("浏览桶内文件并下载", systemImage: "arrow.down.circle")
+            }
+            .disabled(!store.config.isComplete)
+
+            if downloader.isDownloading || downloader.isPaused {
+                VStack(alignment: .leading, spacing: 6) {
+                    Text(downloader.currentFileName ?? downloader.currentKey ?? "")
+                        .font(.callout.weight(.medium))
+                        .lineLimit(1)
+                    ProgressView(value: downloader.progress)
+                    if downloader.totalBytes > 0 {
+                        LabeledContent(
+                            "已下载",
+                            value: "\(UploadEngine.formatBytes(downloader.downloadedBytes)) / \(UploadEngine.formatBytes(downloader.totalBytes))（\(Int(downloader.progress * 100))%）"
+                        )
+                    } else {
+                        LabeledContent(
+                            "已下载",
+                            value: UploadEngine.formatBytes(downloader.downloadedBytes)
+                        )
+                    }
+                    if downloader.isDownloading {
+                        LabeledContent(
+                            "速度",
+                            value: downloader.speedBytesPerSec > 0
+                                ? "\(UploadEngine.formatBytes(Int64(downloader.speedBytesPerSec)))/秒"
+                                : "计算中…"
+                        )
+                        if let eta = downloader.etaSeconds {
+                            LabeledContent("预计剩余", value: UploadEngine.formatDuration(eta))
+                        }
+                    }
+                    if !downloader.statusText.isEmpty {
+                        Text(downloader.statusText)
+                            .font(.footnote)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+                if downloader.isDownloading {
+                    Button("暂停下载") { downloader.pause() }
+                } else if downloader.isPaused {
+                    Button("继续下载") { downloader.resume(config: store.config) }
+                }
+                Button("取消下载", role: .destructive) { downloader.cancel() }
+            } else if !downloader.statusText.isEmpty {
+                Text(downloader.statusText)
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
+            }
+
+            if let dlError = downloader.errorText {
+                Text(dlError)
+                    .font(.callout)
+                    .foregroundStyle(.red)
+                    .textSelection(.enabled)
+            }
+
+            if !downloader.localFiles.isEmpty {
+                ForEach(downloader.localFiles) { file in
+                    VStack(alignment: .leading, spacing: 6) {
+                        HStack {
+                            Text(file.fileName)
+                                .font(.callout)
+                                .lineLimit(1)
+                            Spacer()
+                            Text(UploadEngine.formatBytes(file.size))
+                                .font(.footnote)
+                                .foregroundStyle(.secondary)
+                        }
+                        HStack(spacing: 16) {
+                            Button("保存到「文件」") {
+                                DocumentExporter.export(url: file.url)
+                            }
+                            .font(.footnote)
+                            .buttonStyle(.borderless)
+
+                            Button("分享") {
+                                SharePresenter.present(url: file.url)
+                            }
+                            .font(.footnote)
+                            .buttonStyle(.borderless)
+
+                            Spacer()
+
+                            Button("删除", role: .destructive) {
+                                downloader.deleteLocalFile(file)
+                            }
+                            .font(.footnote)
+                            .buttonStyle(.borderless)
+                        }
+                    }
+                    .padding(.vertical, 2)
+                }
+            }
+        }
+    }
+}
+
+struct BucketBrowserView: View {
+    let config: R2Config
+    @ObservedObject var downloader: DownloadEngine
+    @Environment(\.dismiss) private var dismiss
+
+    @State private var objects: [R2Object] = []
+    @State private var loading = false
+    @State private var errorText: String?
+    @State private var searchText = ""
+    @State private var manualKey = ""
+    @State private var includeAllPrefixes = false
+
+    private var filteredObjects: [R2Object] {
+        let q = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !q.isEmpty else { return objects }
+        return objects.filter { $0.key.localizedCaseInsensitiveContains(q) }
+    }
+
+    var body: some View {
+        NavigationStack {
+            List {
+                Section("按 Key 直接下载") {
+                    HStack {
+                        TextField("输入对象 Key（如 backup/a.zip）", text: $manualKey)
+                            .textInputAutocapitalization(.never)
+                            .autocorrectionDisabled()
+                        Button("下载") {
+                            let key = manualKey.trimmingCharacters(in: .whitespacesAndNewlines)
+                            guard !key.isEmpty else { return }
+                            downloader.startDownload(key: key, config: config)
+                            dismiss()
+                        }
+                        .disabled(manualKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                    }
+                }
+
+                if !config.prefix.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    Section {
+                        Toggle("显示整个桶（忽略目录 \(config.prefix)）", isOn: $includeAllPrefixes)
+                            .onChange(of: includeAllPrefixes) { _, _ in
+                                loadObjects()
+                            }
+                    }
+                }
+
+                Section("桶内文件（\(filteredObjects.count)）") {
+                    if loading {
+                        HStack {
+                            ProgressView()
+                            Text("正在读取文件列表…")
+                                .foregroundStyle(.secondary)
+                        }
+                    } else if let errorText {
+                        Text(errorText)
+                            .foregroundStyle(.red)
+                            .font(.callout)
+                            .textSelection(.enabled)
+                    } else if filteredObjects.isEmpty {
+                        Text(objects.isEmpty ? "没有找到文件" : "没有匹配搜索结果的文件")
+                            .foregroundStyle(.secondary)
+                    } else {
+                        ForEach(filteredObjects) { obj in
+                            Button {
+                                downloader.startDownload(
+                                    key: obj.key,
+                                    expectedSize: obj.size,
+                                    config: config
+                                )
+                                dismiss()
+                            } label: {
+                                VStack(alignment: .leading, spacing: 4) {
+                                    Text(obj.fileName)
+                                        .font(.callout.weight(.medium))
+                                        .foregroundStyle(.primary)
+                                        .lineLimit(1)
+                                    HStack {
+                                        Text(obj.key)
+                                            .font(.caption)
+                                            .foregroundStyle(.secondary)
+                                            .lineLimit(1)
+                                        Spacer()
+                                        Text(UploadEngine.formatBytes(obj.size))
+                                            .font(.caption)
+                                            .foregroundStyle(.secondary)
+                                    }
+                                }
+                                .padding(.vertical, 2)
+                            }
+                        }
+                    }
+                }
+            }
+            .navigationTitle("桶内文件")
+            .searchable(text: $searchText, prompt: "搜索文件名或 Key")
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("关闭") { dismiss() }
+                }
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button {
+                        loadObjects()
+                    } label: {
+                        Image(systemName: "arrow.clockwise")
+                    }
+                    .disabled(loading)
+                }
+            }
+            .onAppear {
+                if objects.isEmpty {
+                    loadObjects()
+                }
+            }
+        }
+    }
+
+    private func loadObjects() {
+        loading = true
+        errorText = nil
+        let cfg = config.trimmed
+        let prefix = includeAllPrefixes ? nil : cfg.prefix
+        Task {
+            defer { loading = false }
+            do {
+                objects = try await R2Client(config: cfg).listObjectsV2(prefix: prefix)
+            } catch {
+                errorText = (error as? R2Error)?.message ?? error.localizedDescription
             }
         }
     }
